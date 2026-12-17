@@ -1,6 +1,7 @@
-// The reader's API keys. There can be several, so that when one runs out
-// of quota the page can carry on with the next. Each key remembers its own
-// model, since different keys can see different models.
+// The reader's API keys. There can be several, from different providers,
+// so that the reader can choose which model teaches them and the page can
+// carry on with the next key when one runs out. Each key remembers its
+// provider and its own model.
 
 const AT = "tutor:keys";
 // Where the first version of the page kept its single key.
@@ -18,9 +19,10 @@ export function loadKeys(storage) {
     /* start empty */
   }
   const state = {
-    keys: (Array.isArray(data?.keys) ? data.keys : []).filter(
-      k => k && typeof k.key === "string" && k.key
-    ),
+    // keys saved before there was a choice of provider are Gemini keys
+    keys: (Array.isArray(data?.keys) ? data.keys : [])
+      .filter(k => k && typeof k.key === "string" && k.key)
+      .map(k => ({ provider: "gemini", ...k })),
     active: data?.active || null,
     auto: data?.auto !== false,
   };
@@ -47,9 +49,12 @@ export function saveKeys(storage, state) {
 }
 
 /** Add a key, or update the entry that already holds it. */
-export function addKey(state, { key, label = "", model = "" }) {
+export function addKey(
+  state,
+  { key, label = "", model = "", provider = "gemini" }
+) {
   const value = key.trim();
-  let entry = state.keys.find(k => k.key === value);
+  let entry = state.keys.find(k => k.key === value && k.provider === provider);
   if (entry) {
     if (label.trim()) entry.label = label.trim();
     if (model) entry.model = model;
@@ -57,6 +62,7 @@ export function addKey(state, { key, label = "", model = "" }) {
     entry = {
       id: uid(),
       label: label.trim() || `Key ${state.keys.length + 1}`,
+      provider,
       key: value,
       model,
     };

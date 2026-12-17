@@ -39,12 +39,12 @@ export function newSession({ topic, goal = "", material = "" }) {
   };
 }
 
-/** The conversation in the shape Gemini wants. */
+/** The conversation as the providers take it. */
 export function contents(session) {
   return session.turns.map(t =>
     t.role === "learner"
-      ? { role: "user", parts: [{ text: t.sent }] }
-      : { role: "model", parts: [{ text: t.raw }] }
+      ? { role: "user", text: t.sent }
+      : { role: "assistant", text: t.raw }
   );
 }
 

@@ -1,7 +1,14 @@
 // Run with: node --test src/components/widgets/tutor/tutor.test.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseTurn, parseViz, tutorSystem, vizDocument } from "./protocol.js";
+import { toGeminiSchema } from "./providers/gemini.js";
+import {
+  TURN_SCHEMA,
+  parseTurn,
+  parseViz,
+  tutorSystem,
+  vizDocument,
+} from "./protocol.js";
 import {
   addLearner,
   addViz,
@@ -72,7 +79,7 @@ test("the opening message carries topic and material, later ones the count", () 
   assert.match(s.turns[2].sent, /^\[page: misses_in_a_row=0\]\nbecause duty$/);
   assert.deepEqual(
     contents(s).map(c => c.role),
-    ["user", "model", "user"]
+    ["user", "assistant", "user"]
   );
 });
 
@@ -311,4 +318,55 @@ test("other errors don't burn through the keys, and switching can be off", async
     })
   );
   assert.equal(calls, 1);
+});
+
+test("keys carry a provider; the same key under two providers is two keys", () => {
+  const storage = box();
+  storage.setItem(
+    "tutor:keys",
+    JSON.stringify({ keys: [{ id: "a", label: "Old", key: "k", model: "m" }] })
+  );
+  const state = loadKeys(storage);
+  assert.equal(state.keys[0].provider, "gemini");
+  const c = addKey(state, {
+    key: "sk-ant-1",
+    provider: "anthropic",
+    model: "m",
+  });
+  addKey(state, { key: "sk-ant-1", provider: "openai", model: "m" });
+  assert.equal(c.provider, "anthropic");
+  assert.equal(state.keys.length, 3);
+});
+
+test("a turn that talks about its own format is thrown out", () => {
+  const say = s =>
+    JSON.stringify({
+      say: s,
+      phase: "teaching",
+      verdict: "none",
+      focus: "a",
+      map: [],
+      notes: "",
+    });
+  assert.throws(() =>
+    parseTurn(say("Wait—no extra text outside JSON! Let's fix that!"))
+  );
+  assert.throws(() => parseTurn(say("[page: misses_in_a_row=1] What is x?")));
+  // a lesson about JSON itself is fine
+  assert.equal(
+    parseTurn(say("In JSON, what separates a key from its value?")).verdict,
+    "none"
+  );
+});
+
+test("the turn schema converts to Gemini's dialect", () => {
+  const g = toGeminiSchema(TURN_SCHEMA);
+  assert.equal(g.type, "OBJECT");
+  assert.equal(g.propertyOrdering.at(-1), "say");
+  assert.equal(g.propertyOrdering[0], "verdict");
+  assert.equal(g.properties.viz.nullable, true);
+  assert.equal(g.properties.viz.type, "OBJECT");
+  assert.equal(g.properties.map.items.properties.level.type, "INTEGER");
+  assert.equal(g.properties.verdict.enum.length, 4);
+  assert.equal("additionalProperties" in g, false);
 });

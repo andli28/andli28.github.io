@@ -3,7 +3,7 @@
 
 import skill from "./skill/SKILL.md?raw";
 import visuals from "./skill/VISUALS.md?raw";
-import { ApiError, generate, listModels } from "./gemini.js";
+import { ApiError, PROVIDERS, provider } from "./providers/index.js";
 import {
   addKey,
   loadKeys,
@@ -17,6 +17,7 @@ import { renderMarkdown } from "./markdown.js";
 import {
   TURN_SCHEMA,
   VIZ_SYSTEM,
+  isFormatTalk,
   parseTurn,
   parseViz,
   tutorSystem,
@@ -106,6 +107,13 @@ export function mountTutor(root) {
   root.textContent = "";
 
   const store = loadAll(localStorage);
+  // Before the page learned to reject them, a reply could be the model
+  // talking to itself about the format. Drop one left at the end of a
+  // session, so the tutor can be asked again.
+  for (const s of store.sessions) {
+    const end = s.turns[s.turns.length - 1];
+    if (end?.role === "tutor" && isFormatTalk(end.say)) s.turns.pop();
+  }
   let session = store.sessions.find(s => s.id === store.current) || null;
   let busy = false;
   let abort = null;
@@ -151,17 +159,32 @@ export function mountTutor(root) {
     });
     const input = h("input.st-input", {
       type: "password",
-      placeholder: "Gemini API key",
       autocomplete: "off",
       spellcheck: false,
-      "aria-label": "New Gemini API key",
+      "aria-label": "New API key",
     });
+    const getKey = h("a", { target: "_blank", rel: "noopener" });
+    const which = h(
+      "select.st-input",
+      {
+        "aria-label": "Provider for the new key",
+        onchange: () => hint(),
+      },
+      PROVIDERS.map(p => h("option", { value: p.id }, p.name))
+    );
+    const hint = () => {
+      const p = provider(which.value);
+      input.placeholder = `${p.name} API key (${p.keyHint})`;
+      getKey.href = p.keyUrl;
+      getKey.textContent = `Get a ${p.name} key from ${p.company}`;
+    };
+    hint();
     const add = h("button.st-btn", { type: "submit" }, "Add key");
     const persist = () => saveKeys(localStorage, keys);
 
     async function fetchModels(entry) {
       try {
-        const models = await listModels(entry.key);
+        const models = await provider(entry.provider).listModels(entry.key);
         lists.set(entry.id, models);
         if (!models.some(m => m.id === entry.model)) {
           entry.model = models[0]?.id || "";
@@ -170,7 +193,9 @@ export function mountTutor(root) {
       } catch (e) {
         lists.set(
           entry.id,
-          e.kind === "key" ? "Google didn't accept this key." : explain(e)
+          e.kind === "key"
+            ? `${provider(entry.provider).company} didn't accept this key.`
+            : explain(e)
         );
       }
       if (dialog.open) draw();
@@ -218,7 +243,11 @@ export function mountTutor(root) {
                 },
               }),
               h("strong", null, entry.label),
-              h("span", null, maskKey(entry.key)),
+              h(
+                "span",
+                null,
+                `${provider(entry.provider).name} ${maskKey(entry.key)}`
+              ),
               on && h("em", null, "in use")
             ),
             h(
@@ -274,16 +303,17 @@ export function mountTutor(root) {
           if (!value) return input.focus();
           add.disabled = true;
           status.textContent = "Checking the key…";
+          const p = provider(which.value);
           try {
-            const models = await listModels(value);
+            const models = await p.listModels(value);
             if (!models.length)
-              status.textContent =
-                "That key works, but it has no Gemini text models.";
+              status.textContent = `That key works, but it has no ${p.name} chat models.`;
             else {
               const entry = addKey(keys, {
                 key: value,
-                label: label.value,
+                label: label.value || p.name,
                 model: models[0].id,
+                provider: p.id,
               });
               lists.set(entry.id, models);
               persist();
@@ -293,37 +323,29 @@ export function mountTutor(root) {
           } catch (err) {
             status.textContent =
               err.kind === "key"
-                ? "Google didn't accept that key."
+                ? `${p.company} didn't accept that key.`
                 : explain(err);
           }
           add.disabled = false;
           draw();
         },
       },
+      which,
       label,
       input,
       add
     );
 
     dialog.replaceChildren(
-      h("h2", null, "Your Gemini keys"),
+      h("h2", null, "Your API keys"),
       h(
         "p.st-hint",
         null,
-        "The tutor runs on your own Gemini API keys. They are kept in this browser and sent only to Google. ",
-        h(
-          "a",
-          {
-            href: "https://aistudio.google.com/apikey",
-            target: "_blank",
-            rel: "noopener",
-          },
-          "Get a key from Google AI Studio"
-        ),
-        "."
+        "The tutor runs on your own keys, from Gemini, Claude or OpenAI. They are kept in this browser and each is sent only to its own provider."
       ),
       list,
       form,
+      h("p.st-hint", null, getKey, "."),
       status,
       h(
         "label.st-check",
@@ -334,7 +356,7 @@ export function mountTutor(root) {
       h(
         "p.st-hint",
         null,
-        "Google counts usage per project, so two keys from the same project share one limit. Use keys from different projects."
+        "Two keys from the same account or project usually share one limit. Keys from different providers never do."
       ),
       h("div.st-row", null, h("span.st-grow"), done)
     );
@@ -351,7 +373,7 @@ export function mountTutor(root) {
     if (e.kind === "key")
       return many
         ? "None of your keys could be used. Check them in settings."
-        : "Google didn't accept the key. Check it in settings.";
+        : "The key in use was refused. Check it in settings.";
     if (e.kind === "quota")
       return many
         ? `All ${e.tried} keys have hit their limits. Wait a little, or add another key in settings.`
@@ -363,7 +385,7 @@ export function mountTutor(root) {
   // out.
   async function request(args) {
     const { value, entry, skipped } = await withKeys(keys, e =>
-      generate({ ...args, key: e.key, model: e.model })
+      provider(e.provider).generate({ ...args, key: e.key, model: e.model })
     );
     if (skipped.length) {
       saveKeys(localStorage, keys);
@@ -388,7 +410,7 @@ export function mountTutor(root) {
       for (let attempt = 0; ; attempt++) {
         const raw = await request({
           system: SYSTEM,
-          contents: contents(session),
+          turns: contents(session),
           schema: TURN_SCHEMA,
           signal: abort.signal,
         });
@@ -439,19 +461,16 @@ export function mountTutor(root) {
     try {
       const raw = await request({
         system: VIZ_SYSTEM,
-        contents: [
+        turns: [
           {
             role: "user",
-            parts: [
-              {
-                text: bug
-                  ? `${ask}\n\nYour last attempt failed in the browser with: ${bug}\nBuild it again, more simply, and make sure it runs.`
-                  : ask,
-              },
-            ],
+            text: bug
+              ? `${ask}\n\nYour last attempt failed in the browser with: ${bug}\nBuild it again, more simply, and make sure it runs.`
+              : ask,
           },
         ],
       });
+
       viz.html = parseViz(raw);
       viz.retried = Boolean(bug);
       building.delete(viz.id);
@@ -833,6 +852,16 @@ export function mountTutor(root) {
         )
       );
     if (notice) items.push(h("p.st-notice", { role: "status" }, notice));
+    const last = s.turns[s.turns.length - 1];
+    if (!busy && !failure && last?.role === "learner")
+      items.push(
+        h(
+          "div.st-error.st-lost",
+          { role: "status" },
+          "The tutor's reply didn't arrive.",
+          h("button.st-btn", { type: "button", onclick: reply }, "Ask again")
+        )
+      );
     if (failure)
       items.push(
         h(
