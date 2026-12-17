@@ -15,6 +15,14 @@ import {
   tryOrder,
   withKeys,
 } from "./keys.js";
+import {
+  MAX_BYTES,
+  buildMaterial,
+  bytes,
+  loadRepo,
+  readFiles,
+  suggested,
+} from "./github.js";
 import { renderMarkdown } from "./markdown.js";
 import {
   TURN_SCHEMA,
@@ -403,6 +411,200 @@ export function mountTutor(root) {
     for (const entry of keys.keys) fetchModels(entry);
   }
 
+  // ---- loading a repo ----
+
+  const TOKEN_KEY = "tutor:github";
+  const SHOWN = 300; // rows drawn at once; the filter reaches the rest
+  const repoDialog = h("dialog.st-dialog.st-repo");
+  // Find a repo, tick the files to learn from, and they become the material.
+  function openRepo() {
+    let repo = null;
+    let picked = new Set();
+    let filter = "";
+    let working = false;
+    let problem = "";
+
+    const where = h("input.st-input", {
+      placeholder: "owner/name or a github.com link",
+      autocomplete: "off",
+      spellcheck: false,
+      "aria-label": "Repository",
+    });
+    const token = h("input.st-input", {
+      type: "password",
+      value: localStorage.getItem(TOKEN_KEY) || "",
+      placeholder: "Token (github_pat_…)",
+      autocomplete: "off",
+      spellcheck: false,
+      "aria-label": "GitHub token",
+    });
+    const find = h("input.st-input", {
+      type: "search",
+      placeholder: "Filter files",
+      "aria-label": "Filter files",
+      oninput: e => {
+        filter = e.target.value.trim().toLowerCase();
+        drawFiles();
+      },
+    });
+    const status = h("p.st-hint", { role: "status" });
+    const files = h("ul.st-files");
+    const total = h("p.st-repo-total");
+    const load = h("button.st-btn", { type: "submit" }, "Load");
+    const use = h("button.st-btn.st-primary", { type: "button" }, "Use files");
+    const body = h("div.st-repo-body", { hidden: true }, find, files, total);
+    const auth = () => token.value.trim();
+    const size = () =>
+      repo.files.reduce((n, f) => n + (picked.has(f.path) ? f.size : 0), 0);
+
+    function drawTotal() {
+      const n = size();
+      const over = n > MAX_BYTES;
+      const to = activeKey(keys)
+        ? provider(activeKey(keys).provider).company
+        : "your model provider";
+      total.className = over ? "st-repo-total st-prov-bad" : "st-repo-total";
+      total.textContent = !picked.size
+        ? "Tick the files to learn from."
+        : over
+          ? `${bytes(n)} picked, over the ${bytes(MAX_BYTES)} a session takes. Untick some.`
+          : `${picked.size} ${picked.size === 1 ? "file" : "files"}, ${bytes(n)} of ${bytes(MAX_BYTES)}. They go to ${to} with every message.`;
+      use.disabled = working || !picked.size || over;
+    }
+
+    function drawFiles() {
+      const match = repo.files.filter(
+        f => !filter || f.path.toLowerCase().includes(filter)
+      );
+      files.replaceChildren(
+        ...match.slice(0, SHOWN).map(f =>
+          h(
+            "li",
+            null,
+            h(
+              "label",
+              null,
+              h("input", {
+                type: "checkbox",
+                checked: picked.has(f.path),
+                onchange: e => {
+                  if (e.target.checked) picked.add(f.path);
+                  else picked.delete(f.path);
+                  drawTotal();
+                },
+              }),
+              h("span.st-file-path", null, f.path),
+              h("span.st-file-size", null, bytes(f.size))
+            )
+          )
+        ),
+        match.length > SHOWN
+          ? h(
+              "li.st-files-more",
+              null,
+              `${match.length - SHOWN} more. Filter to find them.`
+            )
+          : !match.length
+            ? h("li.st-files-more", null, "No files match.")
+            : null
+      );
+      drawTotal();
+    }
+
+    function draw() {
+      load.disabled = working;
+      load.textContent = working && !repo ? "Loading…" : "Load";
+      use.textContent = working && repo ? "Fetching…" : "Use files";
+      status.textContent = problem;
+      status.className = problem ? "st-prov-bad" : "st-hint";
+      body.hidden = !repo;
+      if (repo) {
+        if (!problem)
+          status.textContent = `${repo.owner}/${repo.repo}${repo.isPrivate ? " (private)" : ""}, ${repo.files.length} readable files on ${repo.ref}.${repo.cut ? " The repo is too big for GitHub to list in full." : ""}`;
+        drawFiles();
+      } else use.disabled = true;
+    }
+
+    async function run(work) {
+      working = true;
+      problem = "";
+      draw();
+      try {
+        await work();
+      } catch (e) {
+        problem = e?.message || "Something went wrong.";
+      }
+      working = false;
+      if (repoDialog.open) draw();
+    }
+
+    const onLoad = e => {
+      e.preventDefault();
+      if (!where.value.trim()) return where.focus();
+      repo = null;
+      run(async () => {
+        const found = await loadRepo(where.value, { token: auth() });
+        // Keep the token only once GitHub has taken it.
+        if (auth()) localStorage.setItem(TOKEN_KEY, auth());
+        else localStorage.removeItem(TOKEN_KEY);
+        picked = new Set(suggested(found.files));
+        filter = find.value = "";
+        repo = found;
+      });
+    };
+
+    use.onclick = () =>
+      run(async () => {
+        const paths = repo.files.map(f => f.path).filter(p => picked.has(p));
+        const read = await readFiles(repo, paths, { token: auth() });
+        homeDraft.material = buildMaterial(repo, read);
+        if (!homeDraft.topic.trim())
+          homeDraft.topic = `How ${repo.owner}/${repo.repo} works`;
+        repoDialog.close();
+        render();
+      });
+
+    repoDialog.replaceChildren(
+      h("h2", null, "Load from GitHub"),
+      h("form.st-prov-add", { onsubmit: onLoad }, where, load),
+      h(
+        "details.st-repo-token",
+        { open: Boolean(auth()) },
+        h("summary", null, "Private repo? Add a token"),
+        token,
+        h(
+          "p.st-hint",
+          null,
+          "Use a fine-grained token limited to this repo, with read-only Contents access. It stays in this browser and goes only to GitHub. ",
+          h(
+            "a",
+            {
+              href: "https://github.com/settings/personal-access-tokens/new",
+              target: "_blank",
+              rel: "noopener",
+            },
+            "Create a token"
+          )
+        )
+      ),
+      status,
+      body,
+      h(
+        "div.st-row",
+        null,
+        h("span.st-grow"),
+        h(
+          "button.st-btn",
+          { type: "button", onclick: () => repoDialog.close() },
+          "Cancel"
+        ),
+        use
+      )
+    );
+    draw();
+    repoDialog.showModal();
+  }
+
   // ---- talking to the model ----
 
   function explain(e) {
@@ -589,7 +791,7 @@ export function mountTutor(root) {
     headHost,
     h("div.st-panes", null, chatHost, stageEl)
   );
-  root.append(homeEl, sessionEl, dialog);
+  root.append(homeEl, sessionEl, dialog, repoDialog);
 
   function render() {
     const keep = document.activeElement?.dataset?.keep;
@@ -661,7 +863,12 @@ export function mountTutor(root) {
         "details.st-material",
         { open: Boolean(homeDraft.material) },
         h("summary", null, "Learn from something specific"),
-        material
+        material,
+        h(
+          "button.st-btn",
+          { type: "button", onclick: openRepo },
+          "Load files from a GitHub repo"
+        )
       ),
       h(
         "div.st-row",

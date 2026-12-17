@@ -19,6 +19,14 @@ import {
   overall,
   saveAll,
 } from "./session.js";
+import {
+  buildMaterial,
+  isReadable,
+  loadRepo,
+  parseRepo,
+  readFiles,
+  suggested,
+} from "./github.js";
 import { renderMarkdown } from "./markdown.js";
 import {
   activeKey,
@@ -407,4 +415,114 @@ test("a refused key is flagged until it works or is replaced", async () => {
   state.active = a.id;
   await withKeys(state, async () => "ok");
   assert.equal(a.dead, undefined);
+});
+
+test("a repo can be named by owner/name, link or clone address", () => {
+  const at = { owner: "octo", repo: "hello.js", rest: [] };
+  assert.deepEqual(parseRepo("octo/hello.js"), at);
+  assert.deepEqual(parseRepo(" https://github.com/octo/hello.js/ "), at);
+  assert.deepEqual(parseRepo("git@github.com:octo/hello.js.git"), at);
+  assert.deepEqual(parseRepo("github.com/octo/hello.js/tree/dev/src/lib"), {
+    ...at,
+    rest: ["dev", "src", "lib"],
+  });
+  assert.equal(parseRepo("just words"), null);
+  assert.equal(parseRepo(""), null);
+});
+
+test("binaries, lockfiles and build output aren't offered", () => {
+  for (const p of ["src/a.ts", "README.md", "Makefile", ".github/ci.yml"])
+    assert.ok(isReadable(p), p);
+  for (const p of [
+    "logo.png",
+    "pnpm-lock.yaml",
+    "node_modules/x/index.js",
+    "dist/app.js",
+    "lib/jquery.min.js",
+  ])
+    assert.ok(!isReadable(p), p);
+});
+
+// A stand-in for GitHub: one private repo that only "good" can read.
+function fakeGithub(seen) {
+  return async (url, { headers }) => {
+    seen.push({ url, auth: headers.Authorization, accept: headers.Accept });
+    const reply = (status, body, h = {}) => ({
+      ok: status < 400,
+      status,
+      headers: { get: k => h[k] ?? null },
+      json: async () => body,
+      text: async () => body,
+    });
+    if (headers.Authorization && headers.Authorization !== "Bearer good")
+      return reply(401, {});
+    if (!headers.Authorization) return reply(404, {});
+    const path = url.replace("https://api.github.com/repos/octo/app", "");
+    if (path === "")
+      return reply(200, {
+        name: "app",
+        owner: { login: "octo" },
+        default_branch: "main",
+        private: true,
+        description: "An app.",
+      });
+    if (path.startsWith("/git/trees/main"))
+      return reply(200, {
+        truncated: false,
+        tree: [
+          { type: "tree", path: "src" },
+          { type: "blob", path: "README.md", size: 20 },
+          { type: "blob", path: "src/a b.js", size: 30 },
+          { type: "blob", path: "src/logo.png", size: 9000 },
+        ],
+      });
+    if (path.startsWith("/contents/"))
+      return reply(200, `text of ${decodeURIComponent(path.split("?")[0])}\n`);
+    return reply(500, {});
+  };
+}
+
+test("a private repo loads with a token and says why without one", async () => {
+  const seen = [];
+  const fetch = fakeGithub(seen);
+  await assert.rejects(loadRepo("octo/app", { fetch }), /private, add a token/);
+  await assert.rejects(
+    loadRepo("octo/app", { fetch, token: "bad" }),
+    /didn't accept that token/
+  );
+
+  const repo = await loadRepo("octo/app", { fetch, token: "good" });
+  assert.equal(repo.isPrivate, true);
+  assert.equal(repo.ref, "main");
+  assert.deepEqual(
+    repo.files.map(f => f.path),
+    ["README.md", "src/a b.js"]
+  );
+  assert.deepEqual(suggested(repo.files), ["README.md"]);
+
+  const read = await readFiles(repo, ["src/a b.js", "README.md"], {
+    fetch,
+    token: "good",
+  });
+  assert.equal(read[0].text, "text of /contents/src/a b.js\n");
+  assert.match(seen.at(-1).url, /contents\/.*\?ref=main$/);
+  assert.ok(seen.some(r => r.url.includes("/contents/src/a%20b.js")));
+  assert.equal(seen.at(-1).accept, "application/vnd.github.raw+json");
+
+  const material = buildMaterial(repo, read);
+  assert.match(material, /^GitHub repository octo\/app, branch main\./);
+  assert.match(material, /Files in the repo:\nREADME\.md\nsrc\/a b\.js/);
+  assert.match(material, /===== src\/a b\.js =====\ntext of/);
+});
+
+test("a folder link lists only that folder", async () => {
+  const repo = await loadRepo("https://github.com/octo/app/tree/main/src", {
+    fetch: fakeGithub([]),
+    token: "good",
+  });
+  assert.equal(repo.dir, "src");
+  assert.deepEqual(
+    repo.files.map(f => f.path),
+    ["src/a b.js"]
+  );
 });
