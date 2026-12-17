@@ -13,6 +13,15 @@ import {
   saveAll,
 } from "./session.js";
 import { renderMarkdown } from "./markdown.js";
+import {
+  activeKey,
+  addKey,
+  loadKeys,
+  maskKey,
+  removeKey,
+  tryOrder,
+  withKeys,
+} from "./keys.js";
 
 const MAP = [
   { id: "a", name: "Addresses", level: 2 },
@@ -207,4 +216,99 @@ test("markdown escapes, formats and leaves money alone", () => {
     '<div class="st-math"><m d=true>a+b</m></div>'
   );
   assert.equal(renderMarkdown("snake_case_name"), "<p>snake_case_name</p>");
+});
+
+// ---- keys ----
+
+const box = () => {
+  const data = {};
+  return {
+    data,
+    getItem: k => data[k] ?? null,
+    setItem: (k, v) => (data[k] = v),
+    removeItem: k => delete data[k],
+  };
+};
+const quota = () => Object.assign(new Error("limit"), { kind: "quota" });
+
+test("the old single key is carried over", () => {
+  const storage = box();
+  storage.setItem("tutor:key", "AAAA1111");
+  storage.setItem("tutor:model", "gemini-x");
+  const state = loadKeys(storage);
+  assert.equal(state.keys.length, 1);
+  assert.equal(state.keys[0].model, "gemini-x");
+  assert.equal(activeKey(state).key, "AAAA1111");
+  assert.equal(storage.getItem("tutor:key"), null);
+  assert.equal(loadKeys(storage).keys.length, 1);
+});
+
+test("adding the same key twice updates it, removing moves the active key", () => {
+  const state = loadKeys(box());
+  const a = addKey(state, { key: " k-one ", model: "m" });
+  addKey(state, { key: "k-one", label: "Personal" });
+  const b = addKey(state, { key: "k-two", model: "m" });
+  assert.equal(state.keys.length, 2);
+  assert.equal(a.label, "Personal");
+  assert.equal(b.label, "Key 2");
+  assert.equal(maskKey(b.key), "…-two");
+  removeKey(state, a.id);
+  assert.equal(state.active, b.id);
+});
+
+test("a key out of quota hands over to the next, which becomes active", async () => {
+  const state = loadKeys(box());
+  const a = addKey(state, { key: "k-one", model: "m" });
+  addKey(state, { key: "k-none" }); // no model chosen: never tried
+  const c = addKey(state, { key: "k-three", model: "m" });
+  const seen = [];
+  const r = await withKeys(state, async e => {
+    seen.push(e.key);
+    if (e === a) throw quota();
+    return "ok";
+  });
+  assert.deepEqual(seen, ["k-one", "k-three"]);
+  assert.equal(r.value, "ok");
+  assert.equal(r.skipped[0].entry, a);
+  assert.equal(state.active, c.id);
+  // next time it starts from the one that worked, and wraps round
+  assert.deepEqual(
+    tryOrder(state).map(k => k.key),
+    ["k-three", "k-one"]
+  );
+});
+
+test("other errors don't burn through the keys, and switching can be off", async () => {
+  const state = loadKeys(box());
+  addKey(state, { key: "k-one", model: "m" });
+  addKey(state, { key: "k-two", model: "m" });
+  let calls = 0;
+  await assert.rejects(
+    withKeys(state, async () => {
+      calls++;
+      throw Object.assign(new Error("offline"), { kind: "network" });
+    }),
+    /offline/
+  );
+  assert.equal(calls, 1);
+
+  calls = 0;
+  await assert.rejects(
+    withKeys(state, async () => {
+      calls++;
+      throw quota();
+    }),
+    e => e.tried === 2
+  );
+  assert.equal(calls, 2);
+
+  state.auto = false;
+  calls = 0;
+  await assert.rejects(
+    withKeys(state, async () => {
+      calls++;
+      throw quota();
+    })
+  );
+  assert.equal(calls, 1);
 });

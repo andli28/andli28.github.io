@@ -4,6 +4,15 @@
 import skill from "./skill/SKILL.md?raw";
 import visuals from "./skill/VISUALS.md?raw";
 import { ApiError, generate, listModels } from "./gemini.js";
+import {
+  addKey,
+  loadKeys,
+  maskKey,
+  removeKey,
+  saveKeys,
+  tryOrder,
+  withKeys,
+} from "./keys.js";
 import { renderMarkdown } from "./markdown.js";
 import {
   TURN_SCHEMA,
@@ -29,8 +38,6 @@ import {
 } from "./session.js";
 
 const SYSTEM = tutorSystem({ skill, visuals });
-const KEY_AT = "tutor:key";
-const MODEL_AT = "tutor:model";
 const TARGET = 4;
 
 const STARTERS = [
@@ -110,8 +117,9 @@ export function mountTutor(root) {
   const building = new Map(); // viz id -> "building" | error message
   let katex = null;
 
-  const key = () => localStorage.getItem(KEY_AT) || "";
-  const model = () => localStorage.getItem(MODEL_AT) || "";
+  const keys = loadKeys(localStorage);
+  const ready = () => tryOrder(keys).length > 0;
+  let notice = ""; // a line under the chat after a change of key
   const save = () => {
     store.current = session?.id || null;
     saveAll(localStorage, store);
@@ -133,75 +141,176 @@ export function mountTutor(root) {
 
   const dialog = h("dialog.st-dialog");
   function openSettings(then) {
+    const lists = new Map(); // key id -> models, or an error message
+    const status = h("p.st-hint", { role: "status" });
+    const list = h("ul.st-keys");
+    const label = h("input.st-input", {
+      placeholder: "Name, e.g. Personal",
+      autocomplete: "off",
+      "aria-label": "Name for the new key",
+    });
     const input = h("input.st-input", {
       type: "password",
-      value: key(),
       placeholder: "Gemini API key",
       autocomplete: "off",
       spellcheck: false,
-      "aria-label": "Gemini API key",
+      "aria-label": "New Gemini API key",
     });
-    const select = h("select.st-input", { "aria-label": "Model" });
-    const status = h("p.st-hint", { role: "status" });
-    const done = h("button.st-btn.st-primary", { type: "submit" }, "Save");
-    let models = [];
+    const add = h("button.st-btn", { type: "submit" }, "Add key");
+    const persist = () => saveKeys(localStorage, keys);
 
-    const fill = () => {
-      select.textContent = "";
-      const chosen = models.some(m => m.id === model())
-        ? model()
-        : models[0]?.id;
-      for (const m of models)
-        select.append(
-          h("option", { value: m.id, selected: m.id === chosen }, m.label)
-        );
-      select.disabled = !models.length;
-    };
-    const check = async () => {
-      const k = input.value.trim();
-      if (!k) return false;
-      status.textContent = "Checking the key…";
+    async function fetchModels(entry) {
       try {
-        models = await listModels(k);
-        fill();
-        status.textContent = models.length
-          ? `Key works. ${models.length} models available.`
-          : "The key works, but it has no Gemini text models.";
-        return models.length > 0;
+        const models = await listModels(entry.key);
+        lists.set(entry.id, models);
+        if (!models.some(m => m.id === entry.model)) {
+          entry.model = models[0]?.id || "";
+          persist();
+        }
       } catch (e) {
-        models = [];
-        fill();
-        status.textContent =
-          e.kind === "key"
-            ? "Google didn't accept that key."
-            : e.message || "Couldn't check the key.";
-        return false;
+        lists.set(
+          entry.id,
+          e.kind === "key" ? "Google didn't accept this key." : explain(e)
+        );
       }
-    };
-    input.addEventListener("change", check);
+      if (dialog.open) draw();
+    }
 
-    const form = h(
-      "form",
+    function draw() {
+      list.replaceChildren(
+        ...keys.keys.map(entry => {
+          const models = lists.get(entry.id);
+          const on = entry.id === keys.active;
+          const select = h(
+            "select.st-input",
+            {
+              "aria-label": `Model for ${entry.label}`,
+              disabled: !Array.isArray(models) || !models.length,
+              onchange: e => {
+                entry.model = e.target.value;
+                persist();
+              },
+            },
+            Array.isArray(models)
+              ? models.map(m =>
+                  h(
+                    "option",
+                    { value: m.id, selected: m.id === entry.model },
+                    m.label
+                  )
+                )
+              : h("option", null, models ? "Unavailable" : "Loading models…")
+          );
+          return h(
+            `li${on ? ".st-on" : ""}`,
+            null,
+            h(
+              "label.st-key-pick",
+              null,
+              h("input", {
+                type: "radio",
+                name: "st-key",
+                checked: on,
+                onchange: () => {
+                  keys.active = entry.id;
+                  persist();
+                  draw();
+                },
+              }),
+              h("strong", null, entry.label),
+              h("span", null, maskKey(entry.key)),
+              on && h("em", null, "in use")
+            ),
+            h(
+              "button.st-btn.st-quiet",
+              {
+                type: "button",
+                "aria-label": `Remove ${entry.label}`,
+                onclick: () => {
+                  removeKey(keys, entry.id);
+                  persist();
+                  draw();
+                },
+              },
+              "Remove"
+            ),
+            select,
+            typeof models === "string" && h("p.st-key-bad", null, models)
+          );
+        })
+      );
+      list.hidden = !keys.keys.length;
+      auto.parentElement.hidden = keys.keys.length < 2;
+      done.textContent = then && !tryOrder(keys).length ? "Cancel" : "Done";
+    }
+
+    const auto = h("input", {
+      type: "checkbox",
+      checked: keys.auto,
+      onchange: e => {
+        keys.auto = e.target.checked;
+        persist();
+      },
+    });
+    const done = h(
+      "button.st-btn.st-primary",
       {
-        method: "dialog",
-        onsubmit: async e => {
-          e.preventDefault();
-          done.disabled = true;
-          const ok = models.length ? true : await check();
-          done.disabled = false;
-          if (!ok) return;
-          localStorage.setItem(KEY_AT, input.value.trim());
-          localStorage.setItem(MODEL_AT, select.value);
+        type: "button",
+        onclick: () => {
           dialog.close();
           render();
-          then?.();
+          if (tryOrder(keys).length) then?.();
         },
       },
-      h("h2", null, "Your Gemini key"),
+      "Done"
+    );
+
+    const form = h(
+      "form.st-key-add",
+      {
+        onsubmit: async e => {
+          e.preventDefault();
+          const value = input.value.trim();
+          if (!value) return input.focus();
+          add.disabled = true;
+          status.textContent = "Checking the key…";
+          try {
+            const models = await listModels(value);
+            if (!models.length)
+              status.textContent =
+                "That key works, but it has no Gemini text models.";
+            else {
+              const entry = addKey(keys, {
+                key: value,
+                label: label.value,
+                model: models[0].id,
+              });
+              lists.set(entry.id, models);
+              persist();
+              input.value = label.value = "";
+              status.textContent = `Added ${entry.label}.`;
+            }
+          } catch (err) {
+            status.textContent =
+              err.kind === "key"
+                ? "Google didn't accept that key."
+                : explain(err);
+          }
+          add.disabled = false;
+          draw();
+        },
+      },
+      label,
+      input,
+      add
+    );
+
+    dialog.replaceChildren(
+      h("h2", null, "Your Gemini keys"),
       h(
         "p.st-hint",
         null,
-        "The tutor runs on your own Gemini API key. It is kept in this browser and sent only to Google. ",
+        "The tutor runs on your own Gemini API keys. They are kept in this browser and sent only to Google. ",
         h(
           "a",
           {
@@ -213,49 +322,60 @@ export function mountTutor(root) {
         ),
         "."
       ),
-      h("label.st-label", null, "API key", input),
-      h("label.st-label", null, "Model", select),
+      list,
+      form,
       status,
       h(
-        "div.st-row",
+        "label.st-check",
         null,
-        key() &&
-          h(
-            "button.st-btn.st-quiet",
-            {
-              type: "button",
-              onclick: () => {
-                localStorage.removeItem(KEY_AT);
-                dialog.close();
-                render();
-              },
-            },
-            "Forget key"
-          ),
-        h("span.st-grow"),
-        h(
-          "button.st-btn",
-          { type: "button", onclick: () => dialog.close() },
-          "Cancel"
-        ),
-        done
-      )
+        auto,
+        "When a key runs out, carry on with the next one"
+      ),
+      h(
+        "p.st-hint",
+        null,
+        "Google counts usage per project, so two keys from the same project share one limit. Use keys from different projects."
+      ),
+      h("div.st-row", null, h("span.st-grow"), done)
     );
-    dialog.replaceChildren(form);
-    fill();
+    draw();
     dialog.showModal();
-    if (key()) check();
+    for (const entry of keys.keys) fetchModels(entry);
   }
 
   // ---- talking to the model ----
 
   function explain(e) {
     if (!(e instanceof ApiError)) return e?.message || "Something went wrong.";
+    const many = e.tried > 1;
     if (e.kind === "key")
-      return "Google didn't accept the key. Check it in settings.";
+      return many
+        ? "None of your keys could be used. Check them in settings."
+        : "Google didn't accept the key. Check it in settings.";
     if (e.kind === "quota")
-      return "You've hit the key's rate limit or quota. Wait a little, or pick another model in settings.";
+      return many
+        ? `All ${e.tried} keys have hit their limits. Wait a little, or add another key in settings.`
+        : "This key has hit its rate limit or quota. Wait a little, pick another model, or add a second key in settings.";
     return e.message;
+  }
+
+  // One request, on the key in use, moving to the next key if it has run
+  // out.
+  async function request(args) {
+    const { value, entry, skipped } = await withKeys(keys, e =>
+      generate({ ...args, key: e.key, model: e.model })
+    );
+    if (skipped.length) {
+      saveKeys(localStorage, keys);
+      const why = skipped
+        .map(
+          x =>
+            `${x.entry.label} ${x.kind === "quota" ? "hit its limit" : "was refused"}`
+        )
+        .join(", ");
+      notice = `${why}. Now using ${entry.label}.`;
+    }
+    return value;
   }
 
   async function reply() {
@@ -266,9 +386,7 @@ export function mountTutor(root) {
     try {
       let turn;
       for (let attempt = 0; ; attempt++) {
-        const raw = await generate({
-          key: key(),
-          model: model(),
+        const raw = await request({
           system: SYSTEM,
           contents: contents(session),
           schema: TURN_SCHEMA,
@@ -319,9 +437,7 @@ export function mountTutor(root) {
     });
     const owner = session;
     try {
-      const raw = await generate({
-        key: key(),
-        model: model(),
+      const raw = await request({
         system: VIZ_SYSTEM,
         contents: [
           {
@@ -362,7 +478,8 @@ export function mountTutor(root) {
 
   function send(text, { visual = false } = {}) {
     if (busy || !text.trim()) return;
-    if (!key() || !model()) return openSettings(() => send(text, { visual }));
+    if (!ready()) return openSettings(() => send(text, { visual }));
+    notice = "";
     addLearner(session, text.trim(), { askedForVisual: visual });
     draft = "";
     stick = true;
@@ -371,8 +488,7 @@ export function mountTutor(root) {
 
   function start({ topic, goal, material }) {
     if (!topic.trim()) return;
-    if (!key() || !model())
-      return openSettings(() => start({ topic, goal, material }));
+    if (!ready()) return openSettings(() => start({ topic, goal, material }));
     session = newSession({ topic, goal, material });
     store.sessions.unshift(session);
     tab = "map";
@@ -432,7 +548,7 @@ export function mountTutor(root) {
     return h(
       "button.st-btn.st-quiet",
       { type: "button", onclick: () => openSettings() },
-      key() ? "Settings" : "Add key"
+      keys.keys.length ? "Keys" : "Add key"
     );
   }
 
@@ -716,6 +832,7 @@ export function mountTutor(root) {
           h("span.sr-only", null, "The tutor is thinking")
         )
       );
+    if (notice) items.push(h("p.st-notice", { role: "status" }, notice));
     if (failure)
       items.push(
         h(
