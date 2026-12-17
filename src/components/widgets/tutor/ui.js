@@ -1,0 +1,1007 @@
+// The Tutor page: a chat on one side, a stage on the other. The stage
+// holds the skill map and whatever visualization the tutor last asked for.
+
+import skill from "./skill/SKILL.md?raw";
+import visuals from "./skill/VISUALS.md?raw";
+import { ApiError, generate, listModels } from "./gemini.js";
+import { renderMarkdown } from "./markdown.js";
+import {
+  TURN_SCHEMA,
+  VIZ_SYSTEM,
+  parseTurn,
+  parseViz,
+  tutorSystem,
+  vizDocument,
+  vizRequest,
+} from "./protocol.js";
+import {
+  LEVELS,
+  addLearner,
+  addViz,
+  applyTurn,
+  contents,
+  dropLastLearner,
+  loadAll,
+  newSession,
+  overall,
+  recentExchange,
+  saveAll,
+} from "./session.js";
+
+const SYSTEM = tutorSystem({ skill, visuals });
+const KEY_AT = "tutor:key";
+const MODEL_AT = "tutor:model";
+const TARGET = 4;
+
+const STARTERS = [
+  { topic: "Backpropagation", goal: "I know calculus and basic Python." },
+  { topic: "C++ pointers and ownership", goal: "" },
+  { topic: "Kant's categorical imperative", goal: "" },
+  {
+    topic: "Narrative structure and storytelling",
+    goal: "I want to write better short stories. Make me write.",
+  },
+  {
+    topic: "Corporate rizz",
+    goal: "Charisma at work: presence in meetings, persuading up, small talk, saying no well. Make me practise real lines.",
+  },
+  {
+    topic: "Gaining more agency",
+    goal: "Being high-agency: noticing what I could change, deciding, and acting without waiting for permission. Use real situations from my life.",
+  },
+];
+const PHASE = {
+  diagnostic: "Finding your level",
+  teaching: "Teaching",
+  review: "Review",
+  final: "Final assessment",
+  done: "Complete",
+};
+const VERDICT = { correct: "Right", partial: "Partly", incorrect: "Not yet" };
+const QUICK = [
+  { label: "Show me", text: "Show me.", visual: true },
+  { label: "Just tell me", text: "Just tell me." },
+  { label: "Easier", text: "Easier." },
+  { label: "Harder", text: "Harder." },
+];
+
+/** h("div.a.b", { onclick }, child, ...) */
+function h(spec, attrs, ...kids) {
+  const [tag, ...classes] = spec.split(".");
+  const el = document.createElement(tag || "div");
+  if (classes.length) el.className = classes.join(" ");
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === false || v == null) continue;
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "html") el.innerHTML = v;
+    else if (k in el && k !== "list") el[k] = v;
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat())
+    if (kid != null && kid !== false)
+      el.append(kid.nodeType ? kid : document.createTextNode(kid));
+  return el;
+}
+
+const ago = t => {
+  const m = Math.round((Date.now() - t) / 60000);
+  if (m < 1) return "just now";
+  if (m < 60) return `${m} min ago`;
+  if (m < 60 * 24) return `${Math.round(m / 60)} h ago`;
+  return `${Math.round(m / 1440)} d ago`;
+};
+const isDark = () =>
+  document.documentElement.getAttribute("data-theme") === "dark";
+
+export function mountTutor(root) {
+  if (root.dataset.mounted) return;
+  root.dataset.mounted = "1";
+  root.textContent = "";
+
+  const store = loadAll(localStorage);
+  let session = store.sessions.find(s => s.id === store.current) || null;
+  let busy = false;
+  let abort = null;
+  let failure = null; // { message, retry }
+  let tab = "map"; // stage: "map" | "viz"
+  let view = "chat"; // narrow screens: "chat" | "stage"
+  // which visualization is on the stage
+  let vizAt = session ? session.vizzes.length - 1 : -1;
+  const building = new Map(); // viz id -> "building" | error message
+  let katex = null;
+
+  const key = () => localStorage.getItem(KEY_AT) || "";
+  const model = () => localStorage.getItem(MODEL_AT) || "";
+  const save = () => {
+    store.current = session?.id || null;
+    saveAll(localStorage, store);
+  };
+  const math = (tex, display) =>
+    katex
+      ? katex.renderToString(tex, { displayMode: display, throwOnError: false })
+      : h("code", null, tex).outerHTML;
+  async function needMath(text) {
+    if (katex || !/\$/.test(text)) return;
+    try {
+      katex = (await import("katex")).default;
+    } catch {
+      /* maths stays as code */
+    }
+  }
+
+  // ---- settings ----
+
+  const dialog = h("dialog.st-dialog");
+  function openSettings(then) {
+    const input = h("input.st-input", {
+      type: "password",
+      value: key(),
+      placeholder: "Gemini API key",
+      autocomplete: "off",
+      spellcheck: false,
+      "aria-label": "Gemini API key",
+    });
+    const select = h("select.st-input", { "aria-label": "Model" });
+    const status = h("p.st-hint", { role: "status" });
+    const done = h("button.st-btn.st-primary", { type: "submit" }, "Save");
+    let models = [];
+
+    const fill = () => {
+      select.textContent = "";
+      const chosen = models.some(m => m.id === model())
+        ? model()
+        : models[0]?.id;
+      for (const m of models)
+        select.append(
+          h("option", { value: m.id, selected: m.id === chosen }, m.label)
+        );
+      select.disabled = !models.length;
+    };
+    const check = async () => {
+      const k = input.value.trim();
+      if (!k) return false;
+      status.textContent = "Checking the key…";
+      try {
+        models = await listModels(k);
+        fill();
+        status.textContent = models.length
+          ? `Key works. ${models.length} models available.`
+          : "The key works, but it has no Gemini text models.";
+        return models.length > 0;
+      } catch (e) {
+        models = [];
+        fill();
+        status.textContent =
+          e.kind === "key"
+            ? "Google didn't accept that key."
+            : e.message || "Couldn't check the key.";
+        return false;
+      }
+    };
+    input.addEventListener("change", check);
+
+    const form = h(
+      "form",
+      {
+        method: "dialog",
+        onsubmit: async e => {
+          e.preventDefault();
+          done.disabled = true;
+          const ok = models.length ? true : await check();
+          done.disabled = false;
+          if (!ok) return;
+          localStorage.setItem(KEY_AT, input.value.trim());
+          localStorage.setItem(MODEL_AT, select.value);
+          dialog.close();
+          render();
+          then?.();
+        },
+      },
+      h("h2", null, "Your Gemini key"),
+      h(
+        "p.st-hint",
+        null,
+        "The tutor runs on your own Gemini API key. It is kept in this browser and sent only to Google. ",
+        h(
+          "a",
+          {
+            href: "https://aistudio.google.com/apikey",
+            target: "_blank",
+            rel: "noopener",
+          },
+          "Get a key from Google AI Studio"
+        ),
+        "."
+      ),
+      h("label.st-label", null, "API key", input),
+      h("label.st-label", null, "Model", select),
+      status,
+      h(
+        "div.st-row",
+        null,
+        key() &&
+          h(
+            "button.st-btn.st-quiet",
+            {
+              type: "button",
+              onclick: () => {
+                localStorage.removeItem(KEY_AT);
+                dialog.close();
+                render();
+              },
+            },
+            "Forget key"
+          ),
+        h("span.st-grow"),
+        h(
+          "button.st-btn",
+          { type: "button", onclick: () => dialog.close() },
+          "Cancel"
+        ),
+        done
+      )
+    );
+    dialog.replaceChildren(form);
+    fill();
+    dialog.showModal();
+    if (key()) check();
+  }
+
+  // ---- talking to the model ----
+
+  function explain(e) {
+    if (!(e instanceof ApiError)) return e?.message || "Something went wrong.";
+    if (e.kind === "key")
+      return "Google didn't accept the key. Check it in settings.";
+    if (e.kind === "quota")
+      return "You've hit the key's rate limit or quota. Wait a little, or pick another model in settings.";
+    return e.message;
+  }
+
+  async function reply() {
+    busy = true;
+    failure = null;
+    abort = new AbortController();
+    render();
+    try {
+      let turn;
+      for (let attempt = 0; ; attempt++) {
+        const raw = await generate({
+          key: key(),
+          model: model(),
+          system: SYSTEM,
+          contents: contents(session),
+          schema: TURN_SCHEMA,
+          signal: abort.signal,
+        });
+        try {
+          turn = parseTurn(raw);
+          break;
+        } catch (e) {
+          if (attempt) throw e;
+        }
+      }
+      await needMath(turn.say);
+      const result = applyTurn(session, turn);
+      if (result.viz) {
+        const viz = addViz(session, result.viz);
+        vizAt = session.vizzes.length - 1;
+        tab = "viz";
+        buildViz(viz);
+      }
+    } catch (e) {
+      if (e.kind !== "aborted") failure = { message: explain(e), retry: reply };
+      else {
+        // Stopped: give the learner their words back to edit.
+        const last = session.turns[session.turns.length - 1];
+        if (session.turns.length > 1 && last?.role === "learner") {
+          dropLastLearner(session);
+          draft = last.text;
+        }
+      }
+    }
+    busy = false;
+    abort = null;
+    save();
+    render();
+  }
+
+  async function buildViz(viz, bug) {
+    building.set(viz.id, "building");
+    render();
+    const sub = session.map.find(s => s.id === session.focus);
+    const ask = vizRequest({
+      topic: session.topic,
+      subskill: sub?.name,
+      brief: viz.brief,
+      exchange: recentExchange(session),
+      material: session.material,
+    });
+    const owner = session;
+    try {
+      const raw = await generate({
+        key: key(),
+        model: model(),
+        system: VIZ_SYSTEM,
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                text: bug
+                  ? `${ask}\n\nYour last attempt failed in the browser with: ${bug}\nBuild it again, more simply, and make sure it runs.`
+                  : ask,
+              },
+            ],
+          },
+        ],
+      });
+      viz.html = parseViz(raw);
+      viz.retried = Boolean(bug);
+      building.delete(viz.id);
+    } catch (e) {
+      building.set(viz.id, explain(e));
+    }
+    if (owner === session) {
+      save();
+      render();
+    } else saveAll(localStorage, store);
+  }
+
+  // A visualization that throws gets one automatic rebuild.
+  window.addEventListener("message", e => {
+    const data = e.data;
+    if (!data || typeof data.tutorViz !== "string" || !data.error) return;
+    const viz = session?.vizzes.find(v => v.id === data.tutorViz);
+    if (!viz || building.has(viz.id)) return;
+    if (viz.retried) {
+      viz.broken = String(data.error).slice(0, 200);
+      render();
+    } else buildViz(viz, String(data.error).slice(0, 300));
+  });
+
+  function send(text, { visual = false } = {}) {
+    if (busy || !text.trim()) return;
+    if (!key() || !model()) return openSettings(() => send(text, { visual }));
+    addLearner(session, text.trim(), { askedForVisual: visual });
+    draft = "";
+    stick = true;
+    reply();
+  }
+
+  function start({ topic, goal, material }) {
+    if (!topic.trim()) return;
+    if (!key() || !model())
+      return openSettings(() => start({ topic, goal, material }));
+    session = newSession({ topic, goal, material });
+    store.sessions.unshift(session);
+    tab = "map";
+    view = "chat";
+    vizAt = -1;
+    addLearner(session, `Teach me: ${session.topic}`);
+    reply();
+  }
+
+  // ---- drawing ----
+
+  let draft = "";
+  let stick = true; // keep the chat scrolled to the end
+  let homeDraft = { topic: "", goal: "", material: "" };
+
+  // The page's skeleton is built once. A frame reloads whenever it is
+  // taken out of the document, and the learner's place in a visualization
+  // has to survive the next message, so the frame's host never moves.
+  const homeEl = h("div.st-home");
+  const headHost = h("header.st-head");
+  const chatHost = h("section.st-chat", { "aria-label": "Conversation" });
+  const tabsHost = h("div.st-tabs", { role: "tablist" });
+  const topHost = h("div.st-stage-top");
+  const frameHost = h("div.st-frame-host", { hidden: true });
+  const stageEl = h(
+    "section.st-stage",
+    { "aria-label": "Skill map and visualizations" },
+    tabsHost,
+    topHost,
+    frameHost
+  );
+  const sessionEl = h(
+    "div.st-session",
+    null,
+    headHost,
+    h("div.st-panes", null, chatHost, stageEl)
+  );
+  root.append(homeEl, sessionEl, dialog);
+
+  function render() {
+    const keep = document.activeElement?.dataset?.keep;
+    homeEl.hidden = Boolean(session);
+    sessionEl.hidden = !session;
+    if (session) renderSession();
+    else {
+      homeEl.replaceChildren(...renderHome());
+      frameHost.replaceChildren();
+      frameHost.hidden = true;
+      framed = "";
+    }
+    if (keep) root.querySelector(`[data-keep="${keep}"]`)?.focus();
+    const log = root.querySelector(".st-log");
+    if (log && stick) log.scrollTop = log.scrollHeight;
+  }
+
+  function settingsButton() {
+    return h(
+      "button.st-btn.st-quiet",
+      { type: "button", onclick: () => openSettings() },
+      key() ? "Settings" : "Add key"
+    );
+  }
+
+  function renderHome() {
+    const topic = h("input.st-input.st-topic", {
+      value: homeDraft.topic,
+      placeholder: "Anything: a concept, a paper, a function, an argument",
+      "aria-label": "What do you want to learn?",
+      "data-keep": "topic",
+      oninput: e => (homeDraft.topic = e.target.value),
+    });
+    const goal = h("input.st-input", {
+      value: homeDraft.goal,
+      placeholder:
+        "Optional: what you already know, and what you want out of it",
+      "aria-label": "About you",
+      "data-keep": "goal",
+      oninput: e => (homeDraft.goal = e.target.value),
+    });
+    const material = h("textarea.st-input", {
+      value: homeDraft.material,
+      rows: 5,
+      placeholder: "Optional: paste the code, passage or notes to learn from",
+      "aria-label": "Material",
+      "data-keep": "material",
+      oninput: e => (homeDraft.material = e.target.value),
+    });
+    const form = h(
+      "form.st-new",
+      {
+        onsubmit: e => {
+          e.preventDefault();
+          const d = homeDraft;
+          homeDraft = { topic: "", goal: "", material: "" };
+          start(d);
+        },
+      },
+      h("h2.st-title", null, "What do you want to learn?"),
+      topic,
+      goal,
+      h(
+        "details.st-material",
+        { open: Boolean(homeDraft.material) },
+        h("summary", null, "Learn from something specific"),
+        material
+      ),
+      h(
+        "div.st-row",
+        null,
+        h(
+          "div.st-chips",
+          null,
+          STARTERS.map(s =>
+            h(
+              "button.st-chip",
+              {
+                type: "button",
+                onclick: () => {
+                  homeDraft = { ...homeDraft, ...s };
+                  render();
+                  root.querySelector(".st-topic")?.focus();
+                },
+              },
+              s.topic
+            )
+          )
+        )
+      ),
+      h(
+        "div.st-row",
+        null,
+        h(
+          "p.st-hint.st-grow",
+          null,
+          "It starts with a few questions to find your level, then teaches by asking. Miss an idea twice and it builds you something to play with."
+        ),
+        h("button.st-btn.st-primary", { type: "submit" }, "Start")
+      )
+    );
+
+    const past = store.sessions.length
+      ? h(
+          "section.st-past",
+          null,
+          h("h3", null, "Pick up where you left off"),
+          h(
+            "ul",
+            null,
+            store.sessions.map(s => {
+              const placed = s.phase !== "diagnostic";
+              return h(
+                "li",
+                null,
+                h(
+                  "button.st-past-open",
+                  {
+                    type: "button",
+                    onclick: () => {
+                      session = s;
+                      tab = "map";
+                      view = "chat";
+                      vizAt = s.vizzes.length - 1;
+                      stick = true;
+                      save();
+                      needMath(s.turns.map(t => t.say || "").join("")).then(
+                        render
+                      );
+                    },
+                  },
+                  h("span.st-past-topic", null, s.topic),
+                  h(
+                    "span.st-past-meta",
+                    null,
+                    placed ? `${overall(s.map)}%` : "placing",
+                    " · ",
+                    ago(s.updated)
+                  )
+                ),
+                h(
+                  "button.st-btn.st-quiet.st-del",
+                  {
+                    type: "button",
+                    "aria-label": `Delete ${s.topic}`,
+                    onclick: e => {
+                      if (e.currentTarget.dataset.sure) {
+                        store.sessions = store.sessions.filter(x => x !== s);
+                        save();
+                        render();
+                      } else {
+                        e.currentTarget.dataset.sure = "1";
+                        e.currentTarget.textContent = "Delete?";
+                      }
+                    },
+                  },
+                  "×"
+                )
+              );
+            })
+          )
+        )
+      : null;
+
+    return [
+      h("header.st-head", null, h("span.st-grow"), settingsButton()),
+      h("div.st-home-body", null, form, past),
+    ];
+  }
+
+  function renderSession() {
+    const s = session;
+    headHost.replaceChildren(
+      h(
+        "div.st-head-title",
+        null,
+        h("strong", null, s.topic),
+        h("span.st-phase", null, PHASE[s.phase] || "")
+      ),
+      h("span.st-grow"),
+      h(
+        "div.st-switch",
+        { role: "tablist", "aria-label": "View" },
+        ["chat", "stage"].map(v =>
+          h(
+            "button",
+            {
+              type: "button",
+              role: "tab",
+              "aria-selected": String(view === v),
+              onclick: () => {
+                view = v;
+                render();
+              },
+            },
+            v === "chat" ? "Chat" : "Map"
+          )
+        )
+      ),
+      h(
+        "button.st-btn.st-quiet",
+        {
+          type: "button",
+          onclick: () => {
+            abort?.abort();
+            session = null;
+            failure = null;
+            save();
+            render();
+          },
+        },
+        "Topics"
+      ),
+      settingsButton()
+    );
+    sessionEl.className = `st-session st-view-${view}`;
+    chatHost.replaceChildren(...renderChat(s));
+    renderStage(s);
+  }
+
+  const grow = el => {
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
+  };
+  const box = h("textarea.st-box", {
+    rows: 1,
+    "aria-label": "Your answer",
+    "data-keep": "box",
+    oninput: e => {
+      draft = e.target.value;
+      grow(e.target);
+    },
+    onkeydown: e => {
+      const touch = matchMedia("(pointer: coarse)").matches;
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !touch) {
+        e.preventDefault();
+        send(draft);
+      }
+    },
+  });
+
+  function renderChat(s) {
+    const items = [];
+    for (const t of s.turns) {
+      if (t.role === "learner") {
+        items.push(h("div.st-msg.st-me", null, t.text));
+        continue;
+      }
+      const viz = t.vizId && s.vizzes.find(v => v.id === t.vizId);
+      const state = viz && building.get(viz.id);
+      items.push(
+        h(
+          "div.st-msg.st-tutor",
+          null,
+          VERDICT[t.verdict] &&
+            h(`span.st-verdict.st-${t.verdict}`, null, VERDICT[t.verdict]),
+          h("div.st-say", { html: renderMarkdown(t.say, math) }),
+          t.changes?.map(c =>
+            h(
+              `div.st-change.${c.to > c.from ? "st-up" : "st-down"}`,
+              null,
+              `${c.name}: ${c.from} → ${c.to}`,
+              h("span", null, LEVELS[c.to])
+            )
+          ),
+          viz &&
+            h(
+              "button.st-vizchip",
+              {
+                type: "button",
+                onclick: () => {
+                  vizAt = s.vizzes.indexOf(viz);
+                  tab = "viz";
+                  view = "stage";
+                  render();
+                },
+              },
+              h("span.st-vizchip-mark", { "aria-hidden": "true" }),
+              h(
+                "span",
+                null,
+                h("strong", null, viz.title),
+                h(
+                  "em",
+                  null,
+                  state === "building"
+                    ? "Building…"
+                    : state
+                      ? "Couldn't build it"
+                      : "Open the visualization"
+                )
+              )
+            )
+        )
+      );
+    }
+    if (busy)
+      items.push(
+        h(
+          "div.st-msg.st-tutor.st-wait",
+          { role: "status" },
+          h("span.st-dots", { "aria-hidden": "true" }, h("i"), h("i"), h("i")),
+          h("span.sr-only", null, "The tutor is thinking")
+        )
+      );
+    if (failure)
+      items.push(
+        h(
+          "div.st-error",
+          { role: "alert" },
+          failure.message,
+          h(
+            "button.st-btn",
+            { type: "button", onclick: failure.retry },
+            "Try again"
+          )
+        )
+      );
+
+    const log = h(
+      "div.st-log",
+      {
+        onscroll: e => {
+          const el = e.currentTarget;
+          stick = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+        },
+      },
+      h("div.st-log-in", null, items)
+    );
+
+    if (box.value !== draft) box.value = draft;
+    box.placeholder =
+      s.phase === "done" ? "Ask for more, or go deeper" : "Your answer";
+    queueMicrotask(() => grow(box));
+
+    const waiting = busy || Boolean(failure);
+    const composer = h(
+      "form.st-compose",
+      {
+        onsubmit: e => {
+          e.preventDefault();
+          send(draft);
+        },
+      },
+      h(
+        "div.st-quick",
+        null,
+        QUICK.map(q =>
+          h(
+            "button.st-chip",
+            {
+              type: "button",
+              disabled: waiting || s.turns.length < 2,
+              onclick: () => send(q.text, { visual: q.visual }),
+            },
+            q.label
+          )
+        )
+      ),
+      h(
+        "div.st-compose-row",
+        null,
+        box,
+        busy
+          ? h(
+              "button.st-btn",
+              { type: "button", onclick: () => abort?.abort() },
+              "Stop"
+            )
+          : h(
+              "button.st-btn.st-primary",
+              { type: "submit", disabled: Boolean(failure) },
+              "Send"
+            )
+      )
+    );
+    return [log, composer];
+  }
+
+  function renderStage(s) {
+    const hasViz = s.vizzes.length > 0;
+    tabsHost.replaceChildren(
+      ...[
+        ["map", "Skill map"],
+        ["viz", hasViz ? `Visuals (${s.vizzes.length})` : "Visuals"],
+      ].map(([id, label]) =>
+        h(
+          "button",
+          {
+            type: "button",
+            role: "tab",
+            "aria-selected": String(tab === id),
+            onclick: () => {
+              tab = id;
+              render();
+            },
+          },
+          label
+        )
+      )
+    );
+    topHost.replaceChildren(tab === "map" ? renderMap(s) : renderViz(s));
+    syncFrame(s);
+  }
+
+  // Load the current visualization into the frame, or leave the frame
+  // alone if it is already showing it.
+  let framed = "";
+  function syncFrame(s) {
+    const viz = s.vizzes[vizAt];
+    const ready = viz?.html && !building.has(viz.id);
+    const want = ready ? `${viz.id}:${viz.html.length}:${isDark()}` : "";
+    if (want !== framed) {
+      framed = want;
+      frameHost.replaceChildren(
+        ...(ready
+          ? [
+              h("iframe.st-frame", {
+                title: viz.title,
+                sandbox: "allow-scripts",
+                referrerpolicy: "no-referrer",
+                srcdoc: vizDocument(viz.html, {
+                  dark: isDark(),
+                  token: viz.id,
+                }),
+              }),
+            ]
+          : [])
+      );
+    }
+    frameHost.hidden = !ready || tab !== "viz";
+  }
+
+  function renderMap(s) {
+    if (!s.map.length)
+      return h(
+        "div.st-empty",
+        null,
+        "The skill map appears here once the tutor has broken the topic down."
+      );
+    const placing = s.phase === "diagnostic";
+    const pct = overall(s.map);
+    return h(
+      "div.st-map",
+      null,
+      h(
+        "div.st-overall",
+        null,
+        h("span", null, placing ? "Finding your level" : "Overall"),
+        h(
+          "div.st-meter",
+          {
+            role: "img",
+            "aria-label": placing ? "Not placed yet" : `${pct} percent`,
+          },
+          h("i", { style: `width:${placing ? 0 : pct}%` })
+        ),
+        h("b", null, placing ? "" : `${pct}%`)
+      ),
+      h(
+        "ul.st-skills",
+        null,
+        s.map.map(sub => {
+          const here = sub.id === s.focus;
+          return h(
+            `li${here ? ".st-here" : ""}`,
+            null,
+            h(
+              "div.st-skill-name",
+              null,
+              sub.name,
+              here && h("span.st-focus", null, "current focus")
+            ),
+            h(
+              "div.st-bar",
+              {
+                role: "img",
+                "aria-label": placing
+                  ? "Not placed yet"
+                  : `Level ${sub.level} of 5, ${LEVELS[sub.level]}`,
+              },
+              [1, 2, 3, 4, 5].map(n =>
+                h(
+                  `i${!placing && n <= sub.level ? ".st-on" : ""}${n === TARGET ? ".st-target" : ""}`
+                )
+              )
+            ),
+            h(
+              "div.st-skill-level",
+              null,
+              placing ? "placing…" : `${sub.level}/5 · ${LEVELS[sub.level]}`
+            )
+          );
+        })
+      ),
+      h(
+        "p.st-hint",
+        null,
+        `Levels are earned on two separate checks. The course ends when every row reaches ${TARGET}.`
+      )
+    );
+  }
+
+  function renderViz(s) {
+    if (!s.vizzes.length)
+      return h(
+        "div.st-empty",
+        null,
+        "Nothing here yet. Miss an idea twice, or press “Show me”, and the tutor builds something to play with."
+      );
+    vizAt = Math.max(0, Math.min(s.vizzes.length - 1, vizAt));
+    const viz = s.vizzes[vizAt];
+    const state = building.get(viz.id);
+    const step = d => () => {
+      vizAt += d;
+      render();
+    };
+    const bar = h(
+      "div.st-vizbar",
+      null,
+      h("strong", null, viz.title),
+      h("span.st-grow"),
+      s.vizzes.length > 1 &&
+        h(
+          "span.st-pager",
+          null,
+          h(
+            "button.st-btn.st-quiet",
+            {
+              type: "button",
+              disabled: vizAt === 0,
+              "aria-label": "Previous visualization",
+              onclick: step(-1),
+            },
+            "‹"
+          ),
+          `${vizAt + 1} / ${s.vizzes.length}`,
+          h(
+            "button.st-btn.st-quiet",
+            {
+              type: "button",
+              disabled: vizAt === s.vizzes.length - 1,
+              "aria-label": "Next visualization",
+              onclick: step(1),
+            },
+            "›"
+          )
+        ),
+      h(
+        "button.st-btn.st-quiet",
+        {
+          type: "button",
+          disabled: state === "building",
+          onclick: () => {
+            viz.broken = "";
+            buildViz(viz);
+          },
+        },
+        "Rebuild"
+      )
+    );
+    let body;
+    if (state === "building")
+      body = h(
+        "div.st-empty.st-building",
+        { role: "status" },
+        h("span.st-dots", { "aria-hidden": "true" }, h("i"), h("i"), h("i")),
+        "Building the visualization"
+      );
+    else if (state) body = h("div.st-empty", { role: "alert" }, state);
+    else if (!viz.html)
+      body = h(
+        "div.st-empty",
+        null,
+        "This one was cleared to save space. Rebuild it to see it again."
+      );
+    return h(
+      "div.st-viz",
+      null,
+      bar,
+      viz.broken &&
+        h(
+          "p.st-error",
+          { role: "alert" },
+          "This visualization hit an error and may not work. Rebuild it to try again."
+        ),
+      body
+    );
+  }
+
+  if (session)
+    needMath(session.turns.map(t => t.say || "").join("")).then(render);
+  render();
+}

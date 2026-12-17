@@ -18,3 +18,6 @@
 
 # Ignore MDX files
 *.mdx
+# Kept verbatim from upstream
+/src/components/widgets/tutor/skill/SKILL.md
+/src/components/widgets/tutor/skill/LICENSE.md
