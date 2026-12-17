@@ -33,6 +33,10 @@ the answer to the pending question.
 - Narrative and storytelling: a beat timeline with a tension curve that redraws as
   beats are reordered, cut or delayed; scene cards to rearrange; the same scene told
   from two points of view or in two orders, side by side.
+- People skills (charisma, persuasion, negotiation, meetings): a short branching
+  conversation where the learner picks or edits a line and sees how the other
+  person reacts; the same message at different levels of warmth, directness and
+  length, with dials; a stakeholder map showing who needs what from an ask.
 
 ## Practice in writing subjects
 
@@ -41,3 +45,13 @@ to produce something short (a logline, an opening line, a scene outline in five
 beats, a rewrite of a flat passage) and then judge what they actually wrote. Quote
 their words back when probing. Knowing the name of a structure is level 2 at most;
 levels 4 and 5 are earned by using it well in their own writing.
+
+## Practice in people skills
+
+For charisma, persuasion, workplace communication and similar skills, set scenes
+and play the other person: a sceptical manager, a peer who wants the same
+headcount, a stranger at an offsite. Ask the learner for the exact words they
+would say, then answer in character before stepping out to probe why it landed
+or didn't. Judge the line they wrote, not their description of what they would
+do. Levels 4 and 5 are earned by adapting on the spot when the other person
+pushes back.

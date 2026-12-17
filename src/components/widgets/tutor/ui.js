@@ -41,6 +41,10 @@ const STARTERS = [
     topic: "Narrative structure and storytelling",
     goal: "I want to write better short stories. Make me write.",
   },
+  {
+    topic: "Corporate rizz",
+    goal: "Charisma at work: presence in meetings, persuading up, small talk, saying no well. Make me practise real lines.",
+  },
 ];
 const PHASE = {
   diagnostic: "Finding your level",
