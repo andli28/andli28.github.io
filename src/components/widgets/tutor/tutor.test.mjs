@@ -1,7 +1,14 @@
 // Run with: node --test src/components/widgets/tutor/tutor.test.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseTurn, parseViz, tutorSystem, vizDocument } from "./protocol.js";
+import { toGeminiSchema } from "./providers/gemini.js";
+import {
+  TURN_SCHEMA,
+  parseTurn,
+  parseViz,
+  tutorSystem,
+  vizDocument,
+} from "./protocol.js";
 import {
   addLearner,
   addViz,
@@ -13,6 +20,15 @@ import {
   saveAll,
 } from "./session.js";
 import { renderMarkdown } from "./markdown.js";
+import {
+  activeKey,
+  addKey,
+  loadKeys,
+  maskKey,
+  removeKey,
+  tryOrder,
+  withKeys,
+} from "./keys.js";
 
 const MAP = [
   { id: "a", name: "Addresses", level: 2 },
@@ -63,7 +79,7 @@ test("the opening message carries topic and material, later ones the count", () 
   assert.match(s.turns[2].sent, /^\[page: misses_in_a_row=0\]\nbecause duty$/);
   assert.deepEqual(
     contents(s).map(c => c.role),
-    ["user", "model", "user"]
+    ["user", "assistant", "user"]
   );
 });
 
@@ -207,4 +223,150 @@ test("markdown escapes, formats and leaves money alone", () => {
     '<div class="st-math"><m d=true>a+b</m></div>'
   );
   assert.equal(renderMarkdown("snake_case_name"), "<p>snake_case_name</p>");
+});
+
+// ---- keys ----
+
+const box = () => {
+  const data = {};
+  return {
+    data,
+    getItem: k => data[k] ?? null,
+    setItem: (k, v) => (data[k] = v),
+    removeItem: k => delete data[k],
+  };
+};
+const quota = () => Object.assign(new Error("limit"), { kind: "quota" });
+
+test("the old single key is carried over", () => {
+  const storage = box();
+  storage.setItem("tutor:key", "AAAA1111");
+  storage.setItem("tutor:model", "gemini-x");
+  const state = loadKeys(storage);
+  assert.equal(state.keys.length, 1);
+  assert.equal(state.keys[0].model, "gemini-x");
+  assert.equal(activeKey(state).key, "AAAA1111");
+  assert.equal(storage.getItem("tutor:key"), null);
+  assert.equal(loadKeys(storage).keys.length, 1);
+});
+
+test("adding the same key twice updates it, removing moves the active key", () => {
+  const state = loadKeys(box());
+  const a = addKey(state, { key: " k-one ", model: "m" });
+  addKey(state, { key: "k-one", label: "Personal" });
+  const b = addKey(state, { key: "k-two", model: "m" });
+  assert.equal(state.keys.length, 2);
+  assert.equal(a.label, "Personal");
+  assert.equal(b.label, "Key 2");
+  assert.equal(maskKey(b.key), "…-two");
+  removeKey(state, a.id);
+  assert.equal(state.active, b.id);
+});
+
+test("a key out of quota hands over to the next, which becomes active", async () => {
+  const state = loadKeys(box());
+  const a = addKey(state, { key: "k-one", model: "m" });
+  addKey(state, { key: "k-none" }); // no model chosen: never tried
+  const c = addKey(state, { key: "k-three", model: "m" });
+  const seen = [];
+  const r = await withKeys(state, async e => {
+    seen.push(e.key);
+    if (e === a) throw quota();
+    return "ok";
+  });
+  assert.deepEqual(seen, ["k-one", "k-three"]);
+  assert.equal(r.value, "ok");
+  assert.equal(r.skipped[0].entry, a);
+  assert.equal(state.active, c.id);
+  // next time it starts from the one that worked, and wraps round
+  assert.deepEqual(
+    tryOrder(state).map(k => k.key),
+    ["k-three", "k-one"]
+  );
+});
+
+test("other errors don't burn through the keys, and switching can be off", async () => {
+  const state = loadKeys(box());
+  addKey(state, { key: "k-one", model: "m" });
+  addKey(state, { key: "k-two", model: "m" });
+  let calls = 0;
+  await assert.rejects(
+    withKeys(state, async () => {
+      calls++;
+      throw Object.assign(new Error("offline"), { kind: "network" });
+    }),
+    /offline/
+  );
+  assert.equal(calls, 1);
+
+  calls = 0;
+  await assert.rejects(
+    withKeys(state, async () => {
+      calls++;
+      throw quota();
+    }),
+    e => e.tried === 2
+  );
+  assert.equal(calls, 2);
+
+  state.auto = false;
+  calls = 0;
+  await assert.rejects(
+    withKeys(state, async () => {
+      calls++;
+      throw quota();
+    })
+  );
+  assert.equal(calls, 1);
+});
+
+test("keys carry a provider; the same key under two providers is two keys", () => {
+  const storage = box();
+  storage.setItem(
+    "tutor:keys",
+    JSON.stringify({ keys: [{ id: "a", label: "Old", key: "k", model: "m" }] })
+  );
+  const state = loadKeys(storage);
+  assert.equal(state.keys[0].provider, "gemini");
+  const c = addKey(state, {
+    key: "sk-ant-1",
+    provider: "anthropic",
+    model: "m",
+  });
+  addKey(state, { key: "sk-ant-1", provider: "openai", model: "m" });
+  assert.equal(c.provider, "anthropic");
+  assert.equal(state.keys.length, 3);
+});
+
+test("a turn that talks about its own format is thrown out", () => {
+  const say = s =>
+    JSON.stringify({
+      say: s,
+      phase: "teaching",
+      verdict: "none",
+      focus: "a",
+      map: [],
+      notes: "",
+    });
+  assert.throws(() =>
+    parseTurn(say("Wait—no extra text outside JSON! Let's fix that!"))
+  );
+  assert.throws(() => parseTurn(say("[page: misses_in_a_row=1] What is x?")));
+  // a lesson about JSON itself is fine
+  assert.equal(
+    parseTurn(say("In JSON, what separates a key from its value?")).verdict,
+    "none"
+  );
+});
+
+test("the turn schema converts to Gemini's dialect", () => {
+  const g = toGeminiSchema(TURN_SCHEMA);
+  assert.equal(g.type, "OBJECT");
+  assert.equal(g.propertyOrdering.at(-1), "say");
+  assert.equal(g.propertyOrdering[0], "verdict");
+  assert.equal(g.properties.viz.nullable, true);
+  assert.equal(g.properties.viz.type, "OBJECT");
+  assert.equal(g.properties.map.items.properties.level.type, "INTEGER");
+  assert.equal(g.properties.verdict.enum.length, 4);
+  assert.equal("additionalProperties" in g, false);
 });

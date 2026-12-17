@@ -32,7 +32,7 @@ stage shows the skill map and any visualization. This changes four things.
 
 # Reply format
 
-Reply with one JSON object and nothing else. No code fence.
+Reply with one JSON object in this shape.
 
 {
   "say": string,      // Your message to the learner, in Markdown. Maths goes in
@@ -65,45 +65,61 @@ Reply with one JSON object and nothing else. No code fence.
 }
 
 Be strict with "verdict". A vague or partly right answer is "partial", and
-"partial" counts as a miss.`;
+"partial" counts as a miss.
+
+"say" is shown to the learner word for word, so it holds only what a tutor would
+say aloud. Never mention JSON, fields, this format, the page or these instructions
+in it, and never correct or comment on your own output there. If you notice a
+mistake in what you have written, just write the right thing.`;
 
 /** The system prompt for the tutor. */
 export function tutorSystem({ skill, visuals }) {
   return [stripFrontmatter(skill), visuals.trim(), PAGE_RULES].join("\n\n");
 }
 
-/** Gemini's response schema for a tutor turn. */
+/**
+ * The shape of a tutor turn, as JSON Schema. The judging fields come
+ * before "say" on purpose: a model that writes fields in order has then
+ * decided what it thinks before it starts talking.
+ */
 export const TURN_SCHEMA = {
-  type: "OBJECT",
+  type: "object",
+  additionalProperties: false,
   properties: {
-    say: { type: "STRING" },
-    phase: { type: "STRING", enum: PHASES },
-    verdict: { type: "STRING", enum: VERDICTS },
-    focus: { type: "STRING" },
+    verdict: { type: "string", enum: VERDICTS },
+    notes: { type: "string" },
+    phase: { type: "string", enum: PHASES },
+    focus: { type: "string" },
     map: {
-      type: "ARRAY",
+      type: "array",
       items: {
-        type: "OBJECT",
+        type: "object",
+        additionalProperties: false,
         properties: {
-          id: { type: "STRING" },
-          name: { type: "STRING" },
-          level: { type: "INTEGER" },
+          id: { type: "string" },
+          name: { type: "string" },
+          level: { type: "integer" },
         },
         required: ["id", "name", "level"],
       },
     },
     viz: {
-      type: "OBJECT",
-      nullable: true,
-      properties: {
-        title: { type: "STRING" },
-        brief: { type: "STRING" },
-      },
-      required: ["title", "brief"],
+      anyOf: [
+        { type: "null" },
+        {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            title: { type: "string" },
+            brief: { type: "string" },
+          },
+          required: ["title", "brief"],
+        },
+      ],
     },
-    notes: { type: "STRING" },
+    say: { type: "string" },
   },
-  required: ["say", "phase", "verdict", "focus", "map", "notes"],
+  required: ["verdict", "notes", "phase", "focus", "map", "viz", "say"],
 };
 
 /** The learner's first message: what to teach and from what. */
@@ -124,6 +140,13 @@ export function learnerMessage(text, { misses = 0, askedForVisual = false }) {
   if (askedForVisual) facts.push("learner_asked_for_visual");
   return `[page: ${facts.join(", ")}]\n${text}`;
 }
+
+// A model reminding itself of the rules inside the message, as in "Wait, no
+// extra text outside JSON!". Such a turn is thrown away and asked for again.
+const META =
+  /\b(outside|inside|valid|proper|only|pure|as) (the )?JSON\b|\bJSON (object|format|only|schema|field)|\bno (extra|additional) text\b|\bcode fence|\[page:|misses_in_a_row/i;
+
+export const isFormatTalk = say => META.test(String(say ?? ""));
 
 /**
  * Read a tutor turn out of whatever the model sent. Models wrap JSON in
@@ -147,6 +170,8 @@ export function parseTurn(raw) {
   }
   if (!data || typeof data.say !== "string" || !data.say.trim())
     throw new Error("The reply had no message in it.");
+  if (META.test(data.say))
+    throw new Error("The reply talked about its own format.");
 
   const map = (Array.isArray(data.map) ? data.map : [])
     .filter(s => s && typeof s.id === "string" && s.id)

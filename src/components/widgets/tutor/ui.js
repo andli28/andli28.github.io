@@ -3,11 +3,22 @@
 
 import skill from "./skill/SKILL.md?raw";
 import visuals from "./skill/VISUALS.md?raw";
-import { ApiError, generate, listModels } from "./gemini.js";
+import { ApiError, PROVIDERS, provider } from "./providers/index.js";
+import {
+  activeKey,
+  addKey,
+  loadKeys,
+  maskKey,
+  removeKey,
+  saveKeys,
+  tryOrder,
+  withKeys,
+} from "./keys.js";
 import { renderMarkdown } from "./markdown.js";
 import {
   TURN_SCHEMA,
   VIZ_SYSTEM,
+  isFormatTalk,
   parseTurn,
   parseViz,
   tutorSystem,
@@ -29,8 +40,6 @@ import {
 } from "./session.js";
 
 const SYSTEM = tutorSystem({ skill, visuals });
-const KEY_AT = "tutor:key";
-const MODEL_AT = "tutor:model";
 const TARGET = 4;
 
 const STARTERS = [
@@ -99,6 +108,13 @@ export function mountTutor(root) {
   root.textContent = "";
 
   const store = loadAll(localStorage);
+  // Before the page learned to reject them, a reply could be the model
+  // talking to itself about the format. Drop one left at the end of a
+  // session, so the tutor can be asked again.
+  for (const s of store.sessions) {
+    const end = s.turns[s.turns.length - 1];
+    if (end?.role === "tutor" && isFormatTalk(end.say)) s.turns.pop();
+  }
   let session = store.sessions.find(s => s.id === store.current) || null;
   let busy = false;
   let abort = null;
@@ -110,8 +126,9 @@ export function mountTutor(root) {
   const building = new Map(); // viz id -> "building" | error message
   let katex = null;
 
-  const key = () => localStorage.getItem(KEY_AT) || "";
-  const model = () => localStorage.getItem(MODEL_AT) || "";
+  const keys = loadKeys(localStorage);
+  const ready = () => tryOrder(keys).length > 0;
+  let notice = ""; // a line under the chat after a change of key
   const save = () => {
     store.current = session?.id || null;
     saveAll(localStorage, store);
@@ -132,130 +149,265 @@ export function mountTutor(root) {
   // ---- settings ----
 
   const dialog = h("dialog.st-dialog");
+  // One card per provider. A provider with a key shows its model picker;
+  // one without shows where to paste a key. The reader picks which one
+  // teaches them.
   function openSettings(then) {
-    const input = h("input.st-input", {
-      type: "password",
-      value: key(),
-      placeholder: "Gemini API key",
-      autocomplete: "off",
-      spellcheck: false,
-      "aria-label": "Gemini API key",
-    });
-    const select = h("select.st-input", { "aria-label": "Model" });
-    const status = h("p.st-hint", { role: "status" });
-    const done = h("button.st-btn.st-primary", { type: "submit" }, "Save");
-    let models = [];
+    const lists = new Map(); // key id -> models, or an error message
+    const notes = new Map(); // provider id -> a line under its key field
+    const list = h("ul.st-provs");
+    const persist = () => saveKeys(localStorage, keys);
+    const keyOf = p => keys.keys.find(k => k.provider === p.id);
+    const refused = (p, e) =>
+      e.kind === "key" ? `${p.company} didn't accept that key.` : explain(e);
 
-    const fill = () => {
-      select.textContent = "";
-      const chosen = models.some(m => m.id === model())
-        ? model()
-        : models[0]?.id;
-      for (const m of models)
-        select.append(
-          h("option", { value: m.id, selected: m.id === chosen }, m.label)
-        );
-      select.disabled = !models.length;
-    };
-    const check = async () => {
-      const k = input.value.trim();
-      if (!k) return false;
-      status.textContent = "Checking the key…";
+    async function fetchModels(entry) {
+      const p = provider(entry.provider);
       try {
-        models = await listModels(k);
-        fill();
-        status.textContent = models.length
-          ? `Key works. ${models.length} models available.`
-          : "The key works, but it has no Gemini text models.";
-        return models.length > 0;
+        const models = await p.listModels(entry.key);
+        lists.set(entry.id, models);
+        if (!models.some(m => m.id === entry.model)) {
+          entry.model = models[0]?.id || "";
+          persist();
+        }
       } catch (e) {
-        models = [];
-        fill();
-        status.textContent =
-          e.kind === "key"
-            ? "Google didn't accept that key."
-            : e.message || "Couldn't check the key.";
-        return false;
+        lists.set(entry.id, refused(p, e));
       }
-    };
-    input.addEventListener("change", check);
+      if (dialog.open) draw();
+    }
 
-    const form = h(
-      "form",
-      {
-        method: "dialog",
-        onsubmit: async e => {
-          e.preventDefault();
-          done.disabled = true;
-          const ok = models.length ? true : await check();
-          done.disabled = false;
-          if (!ok) return;
-          localStorage.setItem(KEY_AT, input.value.trim());
-          localStorage.setItem(MODEL_AT, select.value);
-          dialog.close();
-          render();
-          then?.();
-        },
-      },
-      h("h2", null, "Your Gemini key"),
-      h(
-        "p.st-hint",
+    // The paste fields are made once, so a redraw doesn't wipe what's typed.
+    const fields = new Map(
+      PROVIDERS.map(p => [
+        p.id,
+        h("input.st-input", {
+          type: "password",
+          placeholder: `Paste your key (${p.keyHint})`,
+          autocomplete: "off",
+          spellcheck: false,
+          "aria-label": `${p.name} API key`,
+        }),
+      ])
+    );
+
+    async function addFor(p, button) {
+      const field = fields.get(p.id);
+      const value = field.value.trim();
+      if (!value) return field.focus();
+      button.disabled = true;
+      notes.set(p.id, "Checking…");
+      draw();
+      try {
+        const models = await p.listModels(value);
+        if (!models.length)
+          notes.set(p.id, "That key works, but it has no chat models.");
+        else {
+          const entry = addKey(keys, {
+            key: value,
+            label: p.name,
+            model: models[0].id,
+            provider: p.id,
+          });
+          lists.set(entry.id, models);
+          persist();
+          field.value = "";
+          notes.delete(p.id);
+        }
+      } catch (e) {
+        notes.set(p.id, refused(p, e));
+      }
+      draw();
+    }
+
+    function card(p) {
+      const entry = keyOf(p);
+      const head = h(
+        "div.st-prov-head",
         null,
-        "The tutor runs on your own Gemini API key. It is kept in this browser and sent only to Google. ",
-        h(
-          "a",
-          {
-            href: "https://aistudio.google.com/apikey",
-            target: "_blank",
-            rel: "noopener",
-          },
-          "Get a key from Google AI Studio"
-        ),
-        "."
-      ),
-      h("label.st-label", null, "API key", input),
-      h("label.st-label", null, "Model", select),
-      status,
-      h(
-        "div.st-row",
-        null,
-        key() &&
+        h("strong", null, p.name),
+        p.company === p.name ? null : h("span", null, p.company)
+      );
+      if (!entry) {
+        const button = h("button.st-btn", { type: "submit" }, "Add");
+        return h(
+          "li.st-prov",
+          null,
+          head,
           h(
-            "button.st-btn.st-quiet",
+            "form.st-prov-add",
+            {
+              onsubmit: e => {
+                e.preventDefault();
+                addFor(p, button);
+              },
+            },
+            fields.get(p.id),
+            button
+          ),
+          h(
+            notes.has(p.id) && notes.get(p.id) !== "Checking…"
+              ? "p.st-prov-note.st-prov-bad"
+              : "p.st-prov-note",
+            null,
+            notes.get(p.id) ||
+              h(
+                "a",
+                { href: p.keyUrl, target: "_blank", rel: "noopener" },
+                `Get a key from ${p.company}`
+              )
+          )
+        );
+      }
+
+      const models = lists.get(entry.id);
+      const on = entry.id === keys.active;
+      const use = () => {
+        keys.active = entry.id;
+        persist();
+        draw();
+      };
+      return h(
+        `li.st-prov.st-has${on ? ".st-on" : ""}`,
+        null,
+        h(
+          "label.st-prov-pick",
+          null,
+          h("input", {
+            type: "radio",
+            name: "st-prov",
+            checked: on,
+            onchange: use,
+          }),
+          head,
+          h("em", null, on ? "In use" : "Use")
+        ),
+        typeof models === "string"
+          ? h("p.st-prov-bad", null, models)
+          : h(
+              "label.st-prov-model",
+              null,
+              "Model",
+              h(
+                "select.st-input",
+                {
+                  disabled: !models?.length,
+                  onchange: e => {
+                    entry.model = e.target.value;
+                    persist();
+                  },
+                },
+                models
+                  ? models.map(m =>
+                      h(
+                        "option",
+                        { value: m.id, selected: m.id === entry.model },
+                        m.label
+                      )
+                    )
+                  : h("option", null, "Loading…")
+              )
+            ),
+        h(
+          "p.st-prov-note",
+          null,
+          h("code", null, `Key ${maskKey(entry.key)}`),
+          h(
+            "button.st-link",
             {
               type: "button",
               onclick: () => {
-                localStorage.removeItem(KEY_AT);
-                dialog.close();
-                render();
+                removeKey(keys, entry.id);
+                persist();
+                draw();
               },
             },
-            "Forget key"
-          ),
-        h("span.st-grow"),
-        h(
-          "button.st-btn",
-          { type: "button", onclick: () => dialog.close() },
-          "Cancel"
-        ),
-        done
-      )
+            "Remove"
+          )
+        )
+      );
+    }
+
+    function draw() {
+      list.replaceChildren(...PROVIDERS.map(card));
+      auto.parentElement.hidden = keys.keys.length < 2;
+      done.textContent = then && !ready() ? "Cancel" : "Done";
+    }
+
+    const auto = h("input", {
+      type: "checkbox",
+      checked: keys.auto,
+      onchange: e => {
+        keys.auto = e.target.checked;
+        persist();
+      },
+    });
+    const done = h(
+      "button.st-btn.st-primary",
+      {
+        type: "button",
+        onclick: () => {
+          dialog.close();
+          render();
+          if (ready()) then?.();
+        },
+      },
+      "Done"
     );
-    dialog.replaceChildren(form);
-    fill();
+
+    dialog.replaceChildren(
+      h("h2", null, "Choose your model"),
+      h(
+        "p.st-hint",
+        null,
+        "The tutor runs on your own API key. Add one for any provider below. Keys stay in this browser and go only to that provider."
+      ),
+      list,
+      h(
+        "label.st-check",
+        null,
+        auto,
+        "If one hits its limit, carry on with another"
+      ),
+      h("div.st-row", null, h("span.st-grow"), done)
+    );
+    draw();
     dialog.showModal();
-    if (key()) check();
+    for (const entry of keys.keys) fetchModels(entry);
   }
 
   // ---- talking to the model ----
 
   function explain(e) {
     if (!(e instanceof ApiError)) return e?.message || "Something went wrong.";
+    const many = e.tried > 1;
     if (e.kind === "key")
-      return "Google didn't accept the key. Check it in settings.";
+      return many
+        ? "None of your keys could be used. Check them under Model."
+        : "The key in use was refused. Check it under Model.";
     if (e.kind === "quota")
-      return "You've hit the key's rate limit or quota. Wait a little, or pick another model in settings.";
+      return many
+        ? "All your keys have hit their limits. Wait a little, or add another provider."
+        : "This key has hit its rate limit or quota. Wait a little, pick another model, or add another provider.";
     return e.message;
+  }
+
+  // One request, on the key in use, moving to the next key if it has run
+  // out.
+  async function request(args) {
+    const { value, entry, skipped } = await withKeys(keys, e =>
+      provider(e.provider).generate({ ...args, key: e.key, model: e.model })
+    );
+    if (skipped.length) {
+      saveKeys(localStorage, keys);
+      const why = skipped
+        .map(
+          x =>
+            `${provider(x.entry.provider).name} ${x.kind === "quota" ? "hit its limit" : "was refused"}`
+        )
+        .join(", ");
+      notice = `${why}. Now using ${provider(entry.provider).name}.`;
+    }
+    return value;
   }
 
   async function reply() {
@@ -266,11 +418,9 @@ export function mountTutor(root) {
     try {
       let turn;
       for (let attempt = 0; ; attempt++) {
-        const raw = await generate({
-          key: key(),
-          model: model(),
+        const raw = await request({
           system: SYSTEM,
-          contents: contents(session),
+          turns: contents(session),
           schema: TURN_SCHEMA,
           signal: abort.signal,
         });
@@ -319,23 +469,18 @@ export function mountTutor(root) {
     });
     const owner = session;
     try {
-      const raw = await generate({
-        key: key(),
-        model: model(),
+      const raw = await request({
         system: VIZ_SYSTEM,
-        contents: [
+        turns: [
           {
             role: "user",
-            parts: [
-              {
-                text: bug
-                  ? `${ask}\n\nYour last attempt failed in the browser with: ${bug}\nBuild it again, more simply, and make sure it runs.`
-                  : ask,
-              },
-            ],
+            text: bug
+              ? `${ask}\n\nYour last attempt failed in the browser with: ${bug}\nBuild it again, more simply, and make sure it runs.`
+              : ask,
           },
         ],
       });
+
       viz.html = parseViz(raw);
       viz.retried = Boolean(bug);
       building.delete(viz.id);
@@ -362,7 +507,8 @@ export function mountTutor(root) {
 
   function send(text, { visual = false } = {}) {
     if (busy || !text.trim()) return;
-    if (!key() || !model()) return openSettings(() => send(text, { visual }));
+    if (!ready()) return openSettings(() => send(text, { visual }));
+    notice = "";
     addLearner(session, text.trim(), { askedForVisual: visual });
     draft = "";
     stick = true;
@@ -371,8 +517,7 @@ export function mountTutor(root) {
 
   function start({ topic, goal, material }) {
     if (!topic.trim()) return;
-    if (!key() || !model())
-      return openSettings(() => start({ topic, goal, material }));
+    if (!ready()) return openSettings(() => start({ topic, goal, material }));
     session = newSession({ topic, goal, material });
     store.sessions.unshift(session);
     tab = "map";
@@ -432,7 +577,7 @@ export function mountTutor(root) {
     return h(
       "button.st-btn.st-quiet",
       { type: "button", onclick: () => openSettings() },
-      key() ? "Settings" : "Add key"
+      activeKey(keys) ? provider(activeKey(keys).provider).name : "Add key"
     );
   }
 
@@ -714,6 +859,17 @@ export function mountTutor(root) {
           { role: "status" },
           h("span.st-dots", { "aria-hidden": "true" }, h("i"), h("i"), h("i")),
           h("span.sr-only", null, "The tutor is thinking")
+        )
+      );
+    if (notice) items.push(h("p.st-notice", { role: "status" }, notice));
+    const last = s.turns[s.turns.length - 1];
+    if (!busy && !failure && last?.role === "learner")
+      items.push(
+        h(
+          "div.st-error.st-lost",
+          { role: "status" },
+          "The tutor's reply didn't arrive.",
+          h("button.st-btn", { type: "button", onclick: reply }, "Ask again")
         )
       );
     if (failure)

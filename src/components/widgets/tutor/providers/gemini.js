@@ -1,16 +1,9 @@
-// Talking to the Gemini API straight from the browser, with the reader's
-// own key. Nothing here goes through this site.
+// Google's Gemini API, called straight from the browser with the reader's
+// own key.
+
+import { ApiError, kindOf } from "./errors.js";
 
 const BASE = "https://generativelanguage.googleapis.com/v1beta";
-
-export class ApiError extends Error {
-  constructor(message, { status = 0, kind = "other" } = {}) {
-    super(message);
-    this.status = status;
-    /** "key" | "quota" | "blocked" | "network" | "aborted" | "other" */
-    this.kind = kind;
-  }
-}
 
 async function call(path, { key, body, signal }) {
   let res;
@@ -39,12 +32,7 @@ async function call(path, { key, body, signal }) {
   }
   if (!res.ok) {
     const message = data?.error?.message || `Gemini answered ${res.status}.`;
-    const kind =
-      res.status === 429
-        ? "quota"
-        : res.status === 401 || res.status === 403 || /api key/i.test(message)
-          ? "key"
-          : "other";
+    const kind = kindOf(res.status, message);
     throw new ApiError(message, { status: res.status, kind });
   }
   return data;
@@ -69,7 +57,7 @@ const stable = id => (/preview|exp|latest/.test(id) ? 0 : 1);
  * Names change faster than this page does, so the list comes from the API
  * and the reader can pick.
  */
-export async function listModels(key, signal) {
+async function listModels(key, signal) {
   const data = await call("models?pageSize=200", { key, signal });
   return (data?.models || [])
     .filter(m => m.supportedGenerationMethods?.includes("generateContent"))
@@ -92,21 +80,39 @@ export async function listModels(key, signal) {
 }
 
 /**
- * One reply. `schema` asks for JSON in that shape; if this model or API
- * version won't take the schema, ask again for plain JSON, which the
- * prompt already describes.
+ * JSON Schema, as the other providers take it, in the dialect Gemini
+ * wants: upper-case types, `nullable` for "or null", and an explicit
+ * property order (Gemini otherwise writes fields alphabetically).
  */
-export async function generate({
-  key,
-  model,
-  system,
-  contents,
-  schema,
-  signal,
-}) {
+export function toGeminiSchema(schema) {
+  const orNull = schema.anyOf?.find(s => s.type !== "null");
+  if (schema.anyOf && orNull)
+    return { ...toGeminiSchema(orNull), nullable: true };
+  const out = { type: String(schema.type).toUpperCase() };
+  if (schema.enum) out.enum = schema.enum;
+  if (schema.items) out.items = toGeminiSchema(schema.items);
+  if (schema.properties) {
+    out.properties = Object.fromEntries(
+      Object.entries(schema.properties).map(([k, v]) => [k, toGeminiSchema(v)])
+    );
+    out.propertyOrdering = Object.keys(schema.properties);
+    if (schema.required) out.required = schema.required;
+  }
+  return out;
+}
+
+/**
+ * One reply. `schema` (JSON Schema) asks for JSON in that shape; if this
+ * model or API version won't take the schema, ask again for plain JSON,
+ * which the prompt already describes.
+ */
+async function generate({ key, model, system, turns, schema, signal }) {
   const body = {
     systemInstruction: { parts: [{ text: system }] },
-    contents,
+    contents: turns.map(t => ({
+      role: t.role === "assistant" ? "model" : "user",
+      parts: [{ text: t.text }],
+    })),
   };
   const path = `models/${encodeURIComponent(model)}:generateContent`;
   let data;
@@ -119,7 +125,7 @@ export async function generate({
           ...body,
           generationConfig: {
             responseMimeType: "application/json",
-            responseSchema: schema,
+            responseSchema: toGeminiSchema(schema),
           },
         },
       });
@@ -144,3 +150,13 @@ export async function generate({
   }
   return text;
 }
+
+export default {
+  id: "gemini",
+  name: "Gemini",
+  company: "Google",
+  keyUrl: "https://aistudio.google.com/apikey",
+  keyHint: "AIza…",
+  listModels,
+  generate,
+};
