@@ -18,7 +18,7 @@ import { renderMarkdown } from "./markdown.js";
 import {
   TURN_SCHEMA,
   VIZ_SYSTEM,
-  isFormatTalk,
+  isBrokenSay,
   parseTurn,
   parseViz,
   tutorSystem,
@@ -113,7 +113,7 @@ export function mountTutor(root) {
   // session, so the tutor can be asked again.
   for (const s of store.sessions) {
     const end = s.turns[s.turns.length - 1];
-    if (end?.role === "tutor" && isFormatTalk(end.say)) s.turns.pop();
+    if (end?.role === "tutor" && isBrokenSay(end.say)) s.turns.pop();
   }
   let session = store.sessions.find(s => s.id === store.current) || null;
   let busy = false;

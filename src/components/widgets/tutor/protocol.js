@@ -149,6 +149,17 @@ const META =
 export const isFormatTalk = say => META.test(String(say ?? ""));
 
 /**
+ * A message that can't be a real tutor turn: format talk, or a stub such as
+ * "test". Every real turn asks or explains something, so it runs to more
+ * than a couple of words.
+ */
+export const isBrokenSay = say =>
+  isFormatTalk(say) ||
+  String(say ?? "")
+    .trim()
+    .split(/\s+/).length < 3;
+
+/**
  * Read a tutor turn out of whatever the model sent. Models wrap JSON in
  * fences or add a sentence before it often enough to be worth forgiving.
  * Throws if there's no usable turn.
@@ -172,6 +183,8 @@ export function parseTurn(raw) {
     throw new Error("The reply had no message in it.");
   if (META.test(data.say))
     throw new Error("The reply talked about its own format.");
+  if (isBrokenSay(data.say))
+    throw new Error("The reply was a stub, not a real turn.");
 
   const map = (Array.isArray(data.map) ? data.map : [])
     .filter(s => s && typeof s.id === "string" && s.id)

@@ -58,9 +58,9 @@ const started = () => {
 
 test("parseTurn forgives fences and clamps levels", () => {
   const t = parseTurn(
-    'Sure:\n```json\n{"say":"Hi?","phase":"x","verdict":"y","focus":"a","map":[{"id":"a","name":"A","level":9}],"notes":""}\n```'
+    'Sure:\n```json\n{"say":"What is it?","phase":"x","verdict":"y","focus":"a","map":[{"id":"a","name":"A","level":9}],"notes":""}\n```'
   );
-  assert.equal(t.say, "Hi?");
+  assert.equal(t.say, "What is it?");
   assert.equal(t.phase, "teaching");
   assert.equal(t.verdict, "none");
   assert.equal(t.map[0].level, 5);
@@ -369,4 +369,12 @@ test("the turn schema converts to Gemini's dialect", () => {
   assert.equal(g.properties.map.items.properties.level.type, "INTEGER");
   assert.equal(g.properties.verdict.enum.length, 4);
   assert.equal("additionalProperties" in g, false);
+});
+
+test('a stub such as "test" is thrown out, a short real turn is kept', () => {
+  const turn = say =>
+    JSON.stringify({ verdict: "partial", phase: "teaching", map: [], say });
+  assert.throws(() => parseTurn(turn("test")), /stub/);
+  assert.throws(() => parseTurn(turn("  ok.  ")), /stub/);
+  assert.equal(parseTurn(turn("Why is that?")).say, "Why is that?");
 });
