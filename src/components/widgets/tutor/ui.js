@@ -5,6 +5,7 @@ import skill from "./skill/SKILL.md?raw";
 import visuals from "./skill/VISUALS.md?raw";
 import { ApiError, PROVIDERS, provider } from "./providers/index.js";
 import {
+  activeKey,
   addKey,
   loadKeys,
   maskKey,
@@ -148,129 +149,188 @@ export function mountTutor(root) {
   // ---- settings ----
 
   const dialog = h("dialog.st-dialog");
+  // One card per provider. A provider with a key shows its model picker;
+  // one without shows where to paste a key. The reader picks which one
+  // teaches them.
   function openSettings(then) {
     const lists = new Map(); // key id -> models, or an error message
-    const status = h("p.st-hint", { role: "status" });
-    const list = h("ul.st-keys");
-    const label = h("input.st-input", {
-      placeholder: "Name, e.g. Personal",
-      autocomplete: "off",
-      "aria-label": "Name for the new key",
-    });
-    const input = h("input.st-input", {
-      type: "password",
-      autocomplete: "off",
-      spellcheck: false,
-      "aria-label": "New API key",
-    });
-    const getKey = h("a", { target: "_blank", rel: "noopener" });
-    const which = h(
-      "select.st-input",
-      {
-        "aria-label": "Provider for the new key",
-        onchange: () => hint(),
-      },
-      PROVIDERS.map(p => h("option", { value: p.id }, p.name))
-    );
-    const hint = () => {
-      const p = provider(which.value);
-      input.placeholder = `${p.name} API key (${p.keyHint})`;
-      getKey.href = p.keyUrl;
-      getKey.textContent = `Get a ${p.name} key from ${p.company}`;
-    };
-    hint();
-    const add = h("button.st-btn", { type: "submit" }, "Add key");
+    const notes = new Map(); // provider id -> a line under its key field
+    const list = h("ul.st-provs");
     const persist = () => saveKeys(localStorage, keys);
+    const keyOf = p => keys.keys.find(k => k.provider === p.id);
+    const refused = (p, e) =>
+      e.kind === "key" ? `${p.company} didn't accept that key.` : explain(e);
 
     async function fetchModels(entry) {
+      const p = provider(entry.provider);
       try {
-        const models = await provider(entry.provider).listModels(entry.key);
+        const models = await p.listModels(entry.key);
         lists.set(entry.id, models);
         if (!models.some(m => m.id === entry.model)) {
           entry.model = models[0]?.id || "";
           persist();
         }
       } catch (e) {
-        lists.set(
-          entry.id,
-          e.kind === "key"
-            ? `${provider(entry.provider).company} didn't accept this key.`
-            : explain(e)
-        );
+        lists.set(entry.id, refused(p, e));
       }
       if (dialog.open) draw();
     }
 
-    function draw() {
-      list.replaceChildren(
-        ...keys.keys.map(entry => {
-          const models = lists.get(entry.id);
-          const on = entry.id === keys.active;
-          const select = h(
-            "select.st-input",
+    // The paste fields are made once, so a redraw doesn't wipe what's typed.
+    const fields = new Map(
+      PROVIDERS.map(p => [
+        p.id,
+        h("input.st-input", {
+          type: "password",
+          placeholder: `Paste your key (${p.keyHint})`,
+          autocomplete: "off",
+          spellcheck: false,
+          "aria-label": `${p.name} API key`,
+        }),
+      ])
+    );
+
+    async function addFor(p, button) {
+      const field = fields.get(p.id);
+      const value = field.value.trim();
+      if (!value) return field.focus();
+      button.disabled = true;
+      notes.set(p.id, "Checking…");
+      draw();
+      try {
+        const models = await p.listModels(value);
+        if (!models.length)
+          notes.set(p.id, "That key works, but it has no chat models.");
+        else {
+          const entry = addKey(keys, {
+            key: value,
+            label: p.name,
+            model: models[0].id,
+            provider: p.id,
+          });
+          lists.set(entry.id, models);
+          persist();
+          field.value = "";
+          notes.delete(p.id);
+        }
+      } catch (e) {
+        notes.set(p.id, refused(p, e));
+      }
+      draw();
+    }
+
+    function card(p) {
+      const entry = keyOf(p);
+      const head = h(
+        "div.st-prov-head",
+        null,
+        h("strong", null, p.name),
+        p.company === p.name ? null : h("span", null, p.company)
+      );
+      if (!entry) {
+        const button = h("button.st-btn", { type: "submit" }, "Add");
+        return h(
+          "li.st-prov",
+          null,
+          head,
+          h(
+            "form.st-prov-add",
             {
-              "aria-label": `Model for ${entry.label}`,
-              disabled: !Array.isArray(models) || !models.length,
-              onchange: e => {
-                entry.model = e.target.value;
-                persist();
+              onsubmit: e => {
+                e.preventDefault();
+                addFor(p, button);
               },
             },
-            Array.isArray(models)
-              ? models.map(m =>
-                  h(
-                    "option",
-                    { value: m.id, selected: m.id === entry.model },
-                    m.label
-                  )
-                )
-              : h("option", null, models ? "Unavailable" : "Loading models…")
-          );
-          return h(
-            `li${on ? ".st-on" : ""}`,
+            fields.get(p.id),
+            button
+          ),
+          h(
+            notes.has(p.id) && notes.get(p.id) !== "Checking…"
+              ? "p.st-prov-note.st-prov-bad"
+              : "p.st-prov-note",
             null,
-            h(
-              "label.st-key-pick",
-              null,
-              h("input", {
-                type: "radio",
-                name: "st-key",
-                checked: on,
-                onchange: () => {
-                  keys.active = entry.id;
-                  persist();
-                  draw();
-                },
-              }),
-              h("strong", null, entry.label),
+            notes.get(p.id) ||
               h(
-                "span",
-                null,
-                `${provider(entry.provider).name} ${maskKey(entry.key)}`
-              ),
-              on && h("em", null, "in use")
-            ),
-            h(
-              "button.st-btn.st-quiet",
-              {
-                type: "button",
-                "aria-label": `Remove ${entry.label}`,
-                onclick: () => {
-                  removeKey(keys, entry.id);
-                  persist();
-                  draw();
+                "a",
+                { href: p.keyUrl, target: "_blank", rel: "noopener" },
+                `Get a key from ${p.company}`
+              )
+          )
+        );
+      }
+
+      const models = lists.get(entry.id);
+      const on = entry.id === keys.active;
+      const use = () => {
+        keys.active = entry.id;
+        persist();
+        draw();
+      };
+      return h(
+        `li.st-prov.st-has${on ? ".st-on" : ""}`,
+        null,
+        h(
+          "label.st-prov-pick",
+          null,
+          h("input", {
+            type: "radio",
+            name: "st-prov",
+            checked: on,
+            onchange: use,
+          }),
+          head,
+          h("em", null, on ? "In use" : "Use")
+        ),
+        typeof models === "string"
+          ? h("p.st-prov-bad", null, models)
+          : h(
+              "label.st-prov-model",
+              null,
+              "Model",
+              h(
+                "select.st-input",
+                {
+                  disabled: !models?.length,
+                  onchange: e => {
+                    entry.model = e.target.value;
+                    persist();
+                  },
                 },
-              },
-              "Remove"
+                models
+                  ? models.map(m =>
+                      h(
+                        "option",
+                        { value: m.id, selected: m.id === entry.model },
+                        m.label
+                      )
+                    )
+                  : h("option", null, "Loading…")
+              )
             ),
-            select,
-            typeof models === "string" && h("p.st-key-bad", null, models)
-          );
-        })
+        h(
+          "p.st-prov-note",
+          null,
+          h("code", null, `Key ${maskKey(entry.key)}`),
+          h(
+            "button.st-link",
+            {
+              type: "button",
+              onclick: () => {
+                removeKey(keys, entry.id);
+                persist();
+                draw();
+              },
+            },
+            "Remove"
+          )
+        )
       );
-      list.hidden = !keys.keys.length;
+    }
+
+    function draw() {
+      list.replaceChildren(...PROVIDERS.map(card));
       auto.parentElement.hidden = keys.keys.length < 2;
-      done.textContent = then && !tryOrder(keys).length ? "Cancel" : "Done";
+      done.textContent = then && !ready() ? "Cancel" : "Done";
     }
 
     const auto = h("input", {
@@ -288,75 +348,25 @@ export function mountTutor(root) {
         onclick: () => {
           dialog.close();
           render();
-          if (tryOrder(keys).length) then?.();
+          if (ready()) then?.();
         },
       },
       "Done"
     );
 
-    const form = h(
-      "form.st-key-add",
-      {
-        onsubmit: async e => {
-          e.preventDefault();
-          const value = input.value.trim();
-          if (!value) return input.focus();
-          add.disabled = true;
-          status.textContent = "Checking the key…";
-          const p = provider(which.value);
-          try {
-            const models = await p.listModels(value);
-            if (!models.length)
-              status.textContent = `That key works, but it has no ${p.name} chat models.`;
-            else {
-              const entry = addKey(keys, {
-                key: value,
-                label: label.value || p.name,
-                model: models[0].id,
-                provider: p.id,
-              });
-              lists.set(entry.id, models);
-              persist();
-              input.value = label.value = "";
-              status.textContent = `Added ${entry.label}.`;
-            }
-          } catch (err) {
-            status.textContent =
-              err.kind === "key"
-                ? `${p.company} didn't accept that key.`
-                : explain(err);
-          }
-          add.disabled = false;
-          draw();
-        },
-      },
-      which,
-      label,
-      input,
-      add
-    );
-
     dialog.replaceChildren(
-      h("h2", null, "Your API keys"),
+      h("h2", null, "Choose your model"),
       h(
         "p.st-hint",
         null,
-        "The tutor runs on your own keys, from Gemini, Claude or OpenAI. They are kept in this browser and each is sent only to its own provider."
+        "The tutor runs on your own API key. Add one for any provider below. Keys stay in this browser and go only to that provider."
       ),
       list,
-      form,
-      h("p.st-hint", null, getKey, "."),
-      status,
       h(
         "label.st-check",
         null,
         auto,
-        "When a key runs out, carry on with the next one"
-      ),
-      h(
-        "p.st-hint",
-        null,
-        "Two keys from the same account or project usually share one limit. Keys from different providers never do."
+        "If one hits its limit, carry on with another"
       ),
       h("div.st-row", null, h("span.st-grow"), done)
     );
@@ -372,12 +382,12 @@ export function mountTutor(root) {
     const many = e.tried > 1;
     if (e.kind === "key")
       return many
-        ? "None of your keys could be used. Check them in settings."
-        : "The key in use was refused. Check it in settings.";
+        ? "None of your keys could be used. Check them under Model."
+        : "The key in use was refused. Check it under Model.";
     if (e.kind === "quota")
       return many
-        ? `All ${e.tried} keys have hit their limits. Wait a little, or add another key in settings.`
-        : "This key has hit its rate limit or quota. Wait a little, pick another model, or add a second key in settings.";
+        ? "All your keys have hit their limits. Wait a little, or add another provider."
+        : "This key has hit its rate limit or quota. Wait a little, pick another model, or add another provider.";
     return e.message;
   }
 
@@ -392,10 +402,10 @@ export function mountTutor(root) {
       const why = skipped
         .map(
           x =>
-            `${x.entry.label} ${x.kind === "quota" ? "hit its limit" : "was refused"}`
+            `${provider(x.entry.provider).name} ${x.kind === "quota" ? "hit its limit" : "was refused"}`
         )
         .join(", ");
-      notice = `${why}. Now using ${entry.label}.`;
+      notice = `${why}. Now using ${provider(entry.provider).name}.`;
     }
     return value;
   }
@@ -567,7 +577,7 @@ export function mountTutor(root) {
     return h(
       "button.st-btn.st-quiet",
       { type: "button", onclick: () => openSettings() },
-      keys.keys.length ? "Keys" : "Add key"
+      activeKey(keys) ? provider(activeKey(keys).provider).name : "Add key"
     );
   }
 
