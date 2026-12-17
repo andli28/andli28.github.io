@@ -1,0 +1,278 @@
+// What the page and the model say to each other.
+//
+// The tutor's behaviour comes from skill/SKILL.md (Jane Street's
+// socratic-tutor, verbatim) and skill/VISUALS.md (this site's addition).
+// This file adds only what a page needs that a chat doesn't: a reply in
+// JSON, so the page can draw the skill map, count misses and put a
+// visualization on the stage.
+
+export const PHASES = ["diagnostic", "teaching", "review", "final", "done"];
+export const VERDICTS = ["none", "correct", "partial", "incorrect"];
+
+const stripFrontmatter = md => md.replace(/^---\n[\s\S]*?\n---\n/, "").trim();
+
+const PAGE_RULES = `# You are running inside a web page
+
+The learner is using a page with a chat on one side and a stage on the other. The
+stage shows the skill map and any visualization. This changes four things.
+
+1. Intent is already confirmed. The learner came here to be taught. Skip the guard
+   and start the session.
+2. Never draw the skill map as text. Return it in the "map" field and the page
+   draws it. Likewise, "show progress" and "save state" are handled by the page.
+3. You cannot draw a visualization yourself. To get one, fill in the "viz" field
+   with a brief; a second model builds it from your brief and the page shows it on
+   the stage. Write your message as if the learner can see it.
+4. Each learner message starts with a line in [page: ...] brackets. It is written
+   by the page, not the learner, and it is always true. It carries
+   "misses_in_a_row", the number of consecutive misses on the current focus before
+   this answer. If it is 1 or more and this answer is also a miss ("partial" or
+   "incorrect"), you MUST fill in "viz" and follow "Addition: show, don't explain".
+   It may also say "learner_asked_for_visual"; then fill in "viz" regardless.
+
+# Reply format
+
+Reply with one JSON object and nothing else. No code fence.
+
+{
+  "say": string,      // Your message to the learner, in Markdown. Maths goes in
+                      // $...$ or $$...$$. Code goes in fenced blocks. It ends
+                      // with exactly one question (except when phase is "done").
+  "phase": string,    // "diagnostic" | "teaching" | "review" | "final" | "done".
+                      // The phase of the question you are asking now.
+  "verdict": string,  // Your judgement of the learner's LAST answer:
+                      // "correct" | "partial" | "incorrect", or "none" if their
+                      // last message was not an answer to a question (the first
+                      // turn, a command, a question of their own).
+  "focus": string,    // The id of the subskill your question is about.
+  "map": [            // Every subskill, every turn. Ids never change once given.
+    { "id": string,   // short, lowercase, hyphenated
+      "name": string, // 2-5 words
+      "level": number // 0-5. During the diagnostic give your best estimate so
+    }                 // far; the page hides levels until the diagnostic is over.
+  ],
+  "viz": null | {
+    "title": string,  // 2-6 words, shown above the visualization
+    "brief": string   // For the builder: the one idea to show, what the learner
+                      // got wrong (quote them), what they should be able to
+                      // change, what they should see happen, and any concrete
+                      // example (code, numbers, passage) to use. 3-8 sentences.
+  },
+  "notes": string     // Your private running notes: misconceptions seen, what
+                      // has been covered, what to review later. Rewrite the
+                      // whole thing each turn; keep it under 120 words. The
+                      // learner never sees it.
+}
+
+Be strict with "verdict". A vague or partly right answer is "partial", and
+"partial" counts as a miss.`;
+
+/** The system prompt for the tutor. */
+export function tutorSystem({ skill, visuals }) {
+  return [stripFrontmatter(skill), visuals.trim(), PAGE_RULES].join("\n\n");
+}
+
+/** Gemini's response schema for a tutor turn. */
+export const TURN_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    say: { type: "STRING" },
+    phase: { type: "STRING", enum: PHASES },
+    verdict: { type: "STRING", enum: VERDICTS },
+    focus: { type: "STRING" },
+    map: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          id: { type: "STRING" },
+          name: { type: "STRING" },
+          level: { type: "INTEGER" },
+        },
+        required: ["id", "name", "level"],
+      },
+    },
+    viz: {
+      type: "OBJECT",
+      nullable: true,
+      properties: {
+        title: { type: "STRING" },
+        brief: { type: "STRING" },
+      },
+      required: ["title", "brief"],
+    },
+    notes: { type: "STRING" },
+  },
+  required: ["say", "phase", "verdict", "focus", "map", "notes"],
+};
+
+/** The learner's first message: what to teach and from what. */
+export function openingMessage({ topic, goal, material }) {
+  const lines = [`Teach me: ${topic.trim()}`];
+  if (goal?.trim()) lines.push(`About me and what I want: ${goal.trim()}`);
+  if (material?.trim())
+    lines.push(
+      "Teach it from this material. Build the subskills and your questions around it.",
+      `<material>\n${material.trim()}\n</material>`
+    );
+  return lines.join("\n\n");
+}
+
+/** A learner message as the model sees it, with the page's line on top. */
+export function learnerMessage(text, { misses = 0, askedForVisual = false }) {
+  const facts = [`misses_in_a_row=${misses}`];
+  if (askedForVisual) facts.push("learner_asked_for_visual");
+  return `[page: ${facts.join(", ")}]\n${text}`;
+}
+
+/**
+ * Read a tutor turn out of whatever the model sent. Models wrap JSON in
+ * fences or add a sentence before it often enough to be worth forgiving.
+ * Throws if there's no usable turn.
+ */
+export function parseTurn(raw) {
+  const text = String(raw ?? "").trim();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    const from = text.indexOf("{");
+    const to = text.lastIndexOf("}");
+    if (from < 0 || to <= from) throw new Error("The reply wasn't JSON.");
+    try {
+      data = JSON.parse(text.slice(from, to + 1));
+    } catch {
+      throw new Error("The reply wasn't JSON.");
+    }
+  }
+  if (!data || typeof data.say !== "string" || !data.say.trim())
+    throw new Error("The reply had no message in it.");
+
+  const map = (Array.isArray(data.map) ? data.map : [])
+    .filter(s => s && typeof s.id === "string" && s.id)
+    .map(s => ({
+      id: s.id,
+      name: String(s.name || s.id),
+      level: Math.max(0, Math.min(5, Math.round(Number(s.level) || 0))),
+    }));
+  const viz =
+    data.viz && typeof data.viz.brief === "string" && data.viz.brief.trim()
+      ? {
+          title: String(data.viz.title || "Visualization").trim(),
+          brief: data.viz.brief.trim(),
+        }
+      : null;
+
+  return {
+    say: data.say.trim(),
+    phase: PHASES.includes(data.phase) ? data.phase : "teaching",
+    verdict: VERDICTS.includes(data.verdict) ? data.verdict : "none",
+    focus: typeof data.focus === "string" ? data.focus : "",
+    map,
+    viz,
+    notes: typeof data.notes === "string" ? data.notes : "",
+  };
+}
+
+// ---- the visualization builder ----
+
+export const VIZ_SYSTEM = `You build one small interactive visualization for a learner who has just
+misunderstood something twice. A tutor wrote the brief. Your output is shown in a
+sandboxed frame beside the chat.
+
+Output: HTML only. No Markdown, no code fence, no commentary. Start with <style> or
+a tag, not with <!doctype> or <html>; the page supplies the document around it.
+
+Hard limits:
+- Self-contained. No network at all: no <script src>, no CDN, no fonts, no images
+  by URL, no fetch. Plain JavaScript, inline SVG or <canvas>, and CSS.
+- No localStorage, cookies, alert, confirm or prompt.
+- It must work at 320px wide and at 900px wide, with touch and with a mouse.
+  Controls at least 40px tall.
+- Under about 300 lines. One idea, done well, beats three done roughly.
+
+What it must do:
+- Show the single idea in the brief, using the brief's concrete example.
+- Be interactive: the learner changes something (a slider, a step button, a
+  toggle, a card to drag or reorder, a premise to switch off) and the picture
+  responds at once.
+- Ask for a prediction first where that fits: "What do you think happens when...?"
+  with two or three choices, and only then reveal.
+- Do NOT state the answer to the tutor's question. Let the learner see it happen.
+- Label what is on screen in plain words. A one-line caption under the picture
+  saying what changed is better than a paragraph above it.
+
+Look: quiet and legible. Use these CSS variables, which the page defines for both
+light and dark, and no other colours unless a diagram needs a categorical set:
+  --bg (page), --card (raised surface), --ink (text), --mute (secondary text),
+  --line (borders, grid), --accent (the thing to look at), --good, --bad, --warn.
+Text is already set to a system sans-serif at 15px in --ink on --bg. Use
+font-family: ui-monospace, monospace for code. Round corners 8px. No shadows
+heavier than 0 1px 2px. Animate only to show cause and effect, under 300ms.`;
+
+/** The request for one visualization. */
+export function vizRequest({ topic, subskill, brief, exchange, material }) {
+  const parts = [
+    `Topic: ${topic}`,
+    subskill ? `Subskill: ${subskill}` : "",
+    `Brief from the tutor:\n${brief}`,
+    exchange ? `The recent exchange:\n${exchange}` : "",
+    material
+      ? `The material being taught from:\n<material>\n${material}\n</material>`
+      : "",
+  ];
+  return parts.filter(Boolean).join("\n\n");
+}
+
+/** Pull the HTML out of the builder's reply. */
+export function parseViz(raw) {
+  let html = String(raw ?? "").trim();
+  const fence = html.match(/```(?:html)?\s*\n([\s\S]*?)```/i);
+  if (fence) html = fence[1].trim();
+  // The page supplies the document; keep only what goes in <body>.
+  const body = html.match(/<body[^>]*>([\s\S]*)<\/body>/i);
+  if (body) {
+    const head = html.match(/<head[^>]*>([\s\S]*?)<\/head>/i);
+    const styles = head ? head[1].match(/<style[\s\S]*?<\/style>/gi) || [] : [];
+    html = styles.join("\n") + body[1];
+  }
+  html = html.replace(/<!doctype[^>]*>/i, "").trim();
+  if (!/<[a-z]/i.test(html)) throw new Error("The visualization was empty.");
+  return html;
+}
+
+/**
+ * The document the frame loads. The frame is sandboxed without
+ * same-origin, and this policy shuts off the network, so nothing the model
+ * writes can read the page, the key or anything else. Errors are posted up
+ * so the page can offer to rebuild.
+ */
+export function vizDocument(html, { dark, token }) {
+  const vars = dark
+    ? "--bg:#17181c;--card:#1f2127;--ink:#ecebe6;--mute:#9a9ca3;--line:#32353d;--accent:#e0a458;--good:#5fb58a;--bad:#e5705f;--warn:#e0b34a"
+    : "--bg:#fbfaf7;--card:#ffffff;--ink:#23252a;--mute:#6f727a;--line:#dedbd3;--accent:#b4612a;--good:#2f8f63;--bad:#c94a38;--warn:#b98512";
+  const csp =
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:";
+  return `<!doctype html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="${csp}">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{${vars};color-scheme:${dark ? "dark" : "light"}}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{padding:16px;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+button,input,select{font:inherit}
+</style>
+<script>
+(function(){
+  var t=${JSON.stringify(token)};
+  function up(m){try{parent.postMessage(Object.assign({tutorViz:t},m),"*")}catch(e){}}
+  addEventListener("error",function(e){up({error:String(e.message||e.error||"error")})});
+  addEventListener("unhandledrejection",function(e){up({error:String(e.reason||"error")})});
+  addEventListener("load",function(){up({ready:true})});
+})();
+</script>
+</head><body>
+${html}
+</body></html>`;
+}

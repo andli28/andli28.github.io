@@ -1,0 +1,210 @@
+// Run with: node --test src/components/widgets/tutor/tutor.test.mjs
+import test from "node:test";
+import assert from "node:assert/strict";
+import { parseTurn, parseViz, tutorSystem, vizDocument } from "./protocol.js";
+import {
+  addLearner,
+  addViz,
+  applyTurn,
+  contents,
+  loadAll,
+  newSession,
+  overall,
+  saveAll,
+} from "./session.js";
+import { renderMarkdown } from "./markdown.js";
+
+const MAP = [
+  { id: "a", name: "Addresses", level: 2 },
+  { id: "b", name: "Arithmetic", level: 1 },
+];
+const turn = over =>
+  parseTurn(
+    JSON.stringify({
+      say: "What does this print?",
+      phase: "teaching",
+      verdict: "none",
+      focus: "a",
+      map: MAP,
+      viz: null,
+      notes: "",
+      ...over,
+    })
+  );
+const started = () => {
+  const s = newSession({ topic: "C++ pointers" });
+  addLearner(s, "");
+  applyTurn(s, turn({ phase: "diagnostic" }));
+  addLearner(s, "no idea");
+  applyTurn(s, turn({ verdict: "incorrect" }));
+  return s;
+};
+
+test("parseTurn forgives fences and clamps levels", () => {
+  const t = parseTurn(
+    'Sure:\n```json\n{"say":"Hi?","phase":"x","verdict":"y","focus":"a","map":[{"id":"a","name":"A","level":9}],"notes":""}\n```'
+  );
+  assert.equal(t.say, "Hi?");
+  assert.equal(t.phase, "teaching");
+  assert.equal(t.verdict, "none");
+  assert.equal(t.map[0].level, 5);
+  assert.equal(t.viz, null);
+  assert.throws(() => parseTurn("not json"));
+  assert.throws(() => parseTurn('{"say":""}'));
+});
+
+test("the opening message carries topic and material, later ones the count", () => {
+  const s = newSession({ topic: "Kant", material: "Act only..." });
+  addLearner(s, "");
+  assert.match(s.turns[0].sent, /Teach me: Kant/);
+  assert.match(s.turns[0].sent, /<material>\nAct only/);
+  applyTurn(s, turn({}));
+  addLearner(s, "because duty");
+  assert.match(s.turns[2].sent, /^\[page: misses_in_a_row=0\]\nbecause duty$/);
+  assert.deepEqual(
+    contents(s).map(c => c.role),
+    ["user", "model", "user"]
+  );
+});
+
+test("misses in the diagnostic don't count", () => {
+  const s = started();
+  assert.equal(s.misses, 0);
+});
+
+test("two misses in a row force a visualization and reset the count", () => {
+  const s = started();
+  addLearner(s, "5?");
+  let r = applyTurn(s, turn({ verdict: "incorrect" }));
+  assert.equal(r.viz, null);
+  assert.equal(s.misses, 1);
+  assert.match(s.turns.at(-1).raw, /"viz":null/);
+  addLearner(s, "6?");
+  assert.match(s.turns.at(-1).sent, /misses_in_a_row=1/);
+  r = applyTurn(s, turn({ verdict: "partial" }));
+  assert.equal(r.viz.forced, true);
+  assert.equal(r.viz.title, "Addresses");
+  assert.equal(s.misses, 0);
+  // the model is told a visualization was shown
+  assert.match(s.turns.at(-1).raw, /"viz":\{"title":"Addresses"/);
+});
+
+test("the tutor's own visualization is used as is", () => {
+  const s = started();
+  addLearner(s, "5?");
+  applyTurn(s, turn({ verdict: "incorrect" }));
+  addLearner(s, "6?");
+  const r = applyTurn(
+    s,
+    turn({ verdict: "incorrect", viz: { title: "Stack", brief: "Show it." } })
+  );
+  assert.deepEqual(r.viz, { title: "Stack", brief: "Show it.", forced: false });
+});
+
+test("a correct answer or a new focus clears the count", () => {
+  let s = started();
+  addLearner(s, "5?");
+  applyTurn(s, turn({ verdict: "incorrect" }));
+  addLearner(s, "7");
+  applyTurn(s, turn({ verdict: "correct" }));
+  assert.equal(s.misses, 0);
+
+  s = started();
+  addLearner(s, "5?");
+  applyTurn(s, turn({ verdict: "incorrect", focus: "b" }));
+  assert.equal(s.misses, 0);
+});
+
+test("asking for a visual gets one even if the tutor forgets", () => {
+  const s = started();
+  addLearner(s, "show me", { askedForVisual: true });
+  assert.match(s.turns.at(-1).sent, /learner_asked_for_visual/);
+  const r = applyTurn(s, turn({}));
+  assert.equal(r.viz.forced, true);
+});
+
+test("level changes are reported once the diagnostic is over", () => {
+  const s = started();
+  addLearner(s, "7");
+  const r = applyTurn(
+    s,
+    turn({
+      verdict: "correct",
+      map: [
+        { id: "a", name: "Addresses", level: 3 },
+        { id: "b", name: "Arithmetic", level: 1 },
+      ],
+    })
+  );
+  assert.deepEqual(r.changes, [{ id: "a", name: "Addresses", from: 2, to: 3 }]);
+  assert.equal(overall(s.map), 40);
+});
+
+test("saving drops old visualizations when the browser is full", () => {
+  const s = started();
+  addViz(s, { title: "one", brief: "b" }).html = "x".repeat(500);
+  const second = addViz(s, { title: "two", brief: "b" });
+  second.html = "y".repeat(500);
+  second.at += 1;
+  const box = {};
+  const storage = {
+    getItem: k => box[k] ?? null,
+    setItem(k, v) {
+      if (v.length > 2400) throw new Error("full");
+      box[k] = v;
+    },
+  };
+  assert.equal(saveAll(storage, { sessions: [s], current: s.id }), true);
+  const back = loadAll(storage);
+  assert.equal(back.sessions[0].vizzes[0].html, "");
+  assert.equal(back.sessions[0].vizzes[1].html.length, 500);
+});
+
+test("the system prompt holds the skill, the addition and the format", () => {
+  const sys = tutorSystem({
+    skill: "---\nname: x\n---\n# Socratic Tutor\nbody",
+    visuals: "# Addition",
+  });
+  assert.ok(sys.startsWith("# Socratic Tutor"));
+  assert.match(sys, /# Addition/);
+  assert.match(sys, /misses_in_a_row/);
+});
+
+test("parseViz keeps the body and its styles", () => {
+  assert.equal(parseViz("```html\n<div>hi</div>\n```"), "<div>hi</div>");
+  assert.equal(
+    parseViz(
+      "<!doctype html><html><head><style>a{}</style></head><body><p>x</p></body></html>"
+    ),
+    "<style>a{}</style><p>x</p>"
+  );
+  assert.throws(() => parseViz("sorry, no"));
+  const doc = vizDocument("<p>x</p>", { dark: true, token: "t1" });
+  assert.match(doc, /default-src 'none'/);
+  assert.match(doc, /<p>x<\/p>/);
+});
+
+test("markdown escapes, formats and leaves money alone", () => {
+  assert.equal(
+    renderMarkdown("<b>hi</b> **bold** and `a<b`"),
+    "<p>&lt;b&gt;hi&lt;/b&gt; <strong>bold</strong> and <code>a&lt;b</code></p>"
+  );
+  assert.equal(
+    renderMarkdown("- one\n- *two*\n\n1. x"),
+    "<ul><li>one</li><li><em>two</em></li></ul><ol><li>x</li></ol>"
+  );
+  assert.equal(
+    renderMarkdown("```cpp\nint *p = &x;\n```"),
+    '<pre><code data-lang="cpp">int *p = &amp;x;</code></pre>'
+  );
+  const math = (t, d) => `<m d=${d}>${t}</m>`;
+  assert.equal(
+    renderMarkdown("so $x^2$ costs $5 and $10", math),
+    "<p>so <m d=false>x^2</m> costs $5 and $10</p>"
+  );
+  assert.equal(
+    renderMarkdown("$$\na+b\n$$", math),
+    '<div class="st-math"><m d=true>a+b</m></div>'
+  );
+  assert.equal(renderMarkdown("snake_case_name"), "<p>snake_case_name</p>");
+});
