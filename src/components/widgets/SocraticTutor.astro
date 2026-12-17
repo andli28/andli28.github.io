@@ -879,6 +879,19 @@
     font-family: ui-monospace, "SF Mono", Menlo, monospace;
     font-size: 12px;
   }
+  .st-prov.st-dead {
+    border-color: var(--st-bad);
+  }
+  .st .st-warn::after {
+    content: "";
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    margin-left: 7px;
+    border-radius: 50%;
+    background: var(--st-bad);
+    vertical-align: 1px;
+  }
   .st-prov-bad {
     color: var(--st-bad);
     font-size: 13px;

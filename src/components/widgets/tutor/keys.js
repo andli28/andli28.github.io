@@ -72,6 +72,19 @@ export function addKey(
   return entry;
 }
 
+/**
+ * Put a new key in place of the one a provider already has, keeping its
+ * place in the list and whether it's the one in use.
+ */
+export function replaceKey(state, { key, model, provider }) {
+  const entry = state.keys.find(k => k.provider === provider);
+  if (!entry) return addKey(state, { key, model, provider, label: provider });
+  entry.key = key.trim();
+  entry.model = model;
+  delete entry.dead;
+  return entry;
+}
+
 export function removeKey(state, id) {
   state.keys = state.keys.filter(k => k.id !== id);
   if (state.active === id) state.active = state.keys[0]?.id || null;
@@ -112,10 +125,13 @@ export async function withKeys(state, call) {
   for (const entry of order) {
     try {
       const value = await call(entry);
+      delete entry.dead;
       if (skipped.length) state.active = entry.id;
       return { value, entry, skipped };
     } catch (e) {
       last = e;
+      // A refused key stays refused: remember it, so the page can say so.
+      if (e?.kind === "key") entry.dead = true;
       if (e?.kind !== "quota" && e?.kind !== "key") throw e;
       skipped.push({ entry, kind: e.kind });
     }

@@ -23,6 +23,7 @@ import { renderMarkdown } from "./markdown.js";
 import {
   activeKey,
   addKey,
+  replaceKey,
   loadKeys,
   maskKey,
   removeKey,
@@ -377,4 +378,33 @@ test('a stub such as "test" is thrown out, a short real turn is kept', () => {
   assert.throws(() => parseTurn(turn("test")), /stub/);
   assert.throws(() => parseTurn(turn("  ok.  ")), /stub/);
   assert.equal(parseTurn(turn("Why is that?")).say, "Why is that?");
+});
+
+test("a refused key is flagged until it works or is replaced", async () => {
+  const state = { keys: [], active: null, auto: true };
+  const a = addKey(state, { key: "aaaa", model: "m", provider: "gemini" });
+  const b = addKey(state, { key: "bbbb", model: "m", provider: "anthropic" });
+  const refuse = Object.assign(new Error("no"), { kind: "key" });
+  await withKeys(state, async e => {
+    if (e === a) throw refuse;
+    return "ok";
+  });
+  assert.equal(a.dead, true);
+  assert.equal(b.dead, undefined);
+  assert.equal(state.active, b.id);
+
+  const same = replaceKey(state, {
+    key: "cccc",
+    model: "m2",
+    provider: "gemini",
+  });
+  assert.equal(same, a);
+  assert.equal(a.key, "cccc");
+  assert.equal(a.dead, undefined);
+  assert.equal(state.keys.length, 2);
+
+  a.dead = true;
+  state.active = a.id;
+  await withKeys(state, async () => "ok");
+  assert.equal(a.dead, undefined);
 });

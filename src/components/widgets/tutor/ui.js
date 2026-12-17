@@ -10,6 +10,7 @@ import {
   loadKeys,
   maskKey,
   removeKey,
+  replaceKey,
   saveKeys,
   tryOrder,
   withKeys,
@@ -166,12 +167,18 @@ export function mountTutor(root) {
       try {
         const models = await p.listModels(entry.key);
         lists.set(entry.id, models);
-        if (!models.some(m => m.id === entry.model)) {
-          entry.model = models[0]?.id || "";
+        if (entry.dead || !models.some(m => m.id === entry.model)) {
+          delete entry.dead;
+          if (!models.some(m => m.id === entry.model))
+            entry.model = models[0]?.id || "";
           persist();
         }
       } catch (e) {
         lists.set(entry.id, refused(p, e));
+        if (e.kind === "key" && !entry.dead) {
+          entry.dead = true;
+          persist();
+        }
       }
       if (dialog.open) draw();
     }
@@ -202,9 +209,8 @@ export function mountTutor(root) {
         if (!models.length)
           notes.set(p.id, "That key works, but it has no chat models.");
         else {
-          const entry = addKey(keys, {
+          const entry = replaceKey(keys, {
             key: value,
-            label: p.name,
             model: models[0].id,
             provider: p.id,
           });
@@ -227,34 +233,67 @@ export function mountTutor(root) {
         h("strong", null, p.name),
         p.company === p.name ? null : h("span", null, p.company)
       );
+      const button = h(
+        "button.st-btn",
+        { type: "submit" },
+        entry ? "Replace" : "Add"
+      );
+      const form = h(
+        "form.st-prov-add",
+        {
+          onsubmit: e => {
+            e.preventDefault();
+            addFor(p, button);
+          },
+        },
+        fields.get(p.id),
+        button
+      );
+      const remove = entry
+        ? h(
+            "button.st-link",
+            {
+              type: "button",
+              onclick: () => {
+                removeKey(keys, entry.id);
+                persist();
+                draw();
+              },
+            },
+            "Remove"
+          )
+        : null;
+      const getKey = h(
+        "a",
+        { href: p.keyUrl, target: "_blank", rel: "noopener" },
+        `Get a key from ${p.company}`
+      );
+      if (entry?.dead)
+        return h(
+          "li.st-prov.st-dead",
+          null,
+          head,
+          h(
+            "p.st-prov-bad",
+            null,
+            notes.get(p.id) ||
+              `${p.company} no longer accepts your key (${maskKey(entry.key)}). Paste a new one.`
+          ),
+          form,
+          h("p.st-prov-note", null, getKey, remove)
+        );
       if (!entry) {
-        const button = h("button.st-btn", { type: "submit" }, "Add");
         return h(
           "li.st-prov",
           null,
           head,
-          h(
-            "form.st-prov-add",
-            {
-              onsubmit: e => {
-                e.preventDefault();
-                addFor(p, button);
-              },
-            },
-            fields.get(p.id),
-            button
-          ),
+          form,
           h(
             notes.has(p.id) && notes.get(p.id) !== "Checking…"
               ? "p.st-prov-note.st-prov-bad"
               : "p.st-prov-note",
             null,
-            notes.get(p.id) ||
-              h(
-                "a",
-                { href: p.keyUrl, target: "_blank", rel: "noopener" },
-                `Get a key from ${p.company}`
-              )
+            notes.get(p.id) || getKey
           )
         );
       }
@@ -311,18 +350,7 @@ export function mountTutor(root) {
           "p.st-prov-note",
           null,
           h("code", null, `Key ${maskKey(entry.key)}`),
-          h(
-            "button.st-link",
-            {
-              type: "button",
-              onclick: () => {
-                removeKey(keys, entry.id);
-                persist();
-                draw();
-              },
-            },
-            "Remove"
-          )
+          remove
         )
       );
     }
@@ -394,11 +422,17 @@ export function mountTutor(root) {
   // One request, on the key in use, moving to the next key if it has run
   // out.
   async function request(args) {
-    const { value, entry, skipped } = await withKeys(keys, e =>
-      provider(e.provider).generate({ ...args, key: e.key, model: e.model })
-    );
-    if (skipped.length) {
+    let result;
+    try {
+      result = await withKeys(keys, e =>
+        provider(e.provider).generate({ ...args, key: e.key, model: e.model })
+      );
+    } finally {
+      // Which key is in use, and which were refused, may have changed.
       saveKeys(localStorage, keys);
+    }
+    const { value, entry, skipped } = result;
+    if (skipped.length) {
       const why = skipped
         .map(
           x =>
@@ -574,9 +608,14 @@ export function mountTutor(root) {
   }
 
   function settingsButton() {
+    const dead = keys.keys.some(k => k.dead);
     return h(
-      "button.st-btn.st-quiet",
-      { type: "button", onclick: () => openSettings() },
+      `button.st-btn.st-quiet${dead ? ".st-warn" : ""}`,
+      {
+        type: "button",
+        title: dead ? "A key has stopped working" : null,
+        onclick: () => openSettings(),
+      },
       activeKey(keys) ? provider(activeKey(keys).provider).name : "Add key"
     );
   }
