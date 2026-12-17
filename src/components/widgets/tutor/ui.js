@@ -45,6 +45,10 @@ const STARTERS = [
     topic: "Corporate rizz",
     goal: "Charisma at work: presence in meetings, persuading up, small talk, saying no well. Make me practise real lines.",
   },
+  {
+    topic: "Gaining more agency",
+    goal: "Being high-agency: noticing what I could change, deciding, and acting without waiting for permission. Use real situations from my life.",
+  },
 ];
 const PHASE = {
   diagnostic: "Finding your level",

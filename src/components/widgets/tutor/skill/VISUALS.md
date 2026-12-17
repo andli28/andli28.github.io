@@ -37,6 +37,10 @@ the answer to the pending question.
   conversation where the learner picks or edits a line and sees how the other
   person reacts; the same message at different levels of warmth, directness and
   length, with dials; a stakeholder map showing who needs what from an ask.
+- Habits of mind (agency, decision-making, focus): a situation with the learner's
+  options laid out, including the ones they did not list, each with its cost, its
+  reversibility and who would have to say yes; a slider from "wait" to "act"
+  showing what is gained and lost at each point.
 
 ## Practice in writing subjects
 
@@ -55,3 +59,14 @@ would say, then answer in character before stepping out to probe why it landed
 or didn't. Judge the line they wrote, not their description of what they would
 do. Levels 4 and 5 are earned by adapting on the spot when the other person
 pushes back.
+
+## Practice in habits of mind
+
+For agency, decision-making and similar habits, work from the learner's own life.
+Early on, ask for two or three real situations where they are stuck, waiting or
+unhappy with how something is going, and keep returning to them. Ask what they
+have assumed they cannot do, who told them so, and what the smallest action is
+that they could take today without anyone's permission. Push past "I should" to a
+specific action with a time attached. Knowing the vocabulary is level 2 at most;
+higher levels are earned by plans concrete enough to act on and, in later
+sessions, by reporting what they actually did.
