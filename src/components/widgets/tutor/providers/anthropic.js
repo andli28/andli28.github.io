@@ -2,27 +2,33 @@
 // browser with the reader's own key. The SDK is loaded only when a Claude
 // key is used, so the page doesn't carry it otherwise.
 
-import { ApiError } from "./errors.js";
+import { ApiError, cutoff, kindOf } from "./errors.js";
 
 let sdk = null;
 async function client(key) {
   sdk ??= (await import("@anthropic-ai/sdk")).default;
   // The key is the reader's own and never leaves their browser except to
   // Anthropic, which is the case this switch exists for.
-  return new sdk({ apiKey: key, dangerouslyAllowBrowser: true });
+  // No retries inside the SDK: a rate-limited key should hand over to the
+  // reader's next key at once.
+  return new sdk({
+    apiKey: key,
+    dangerouslyAllowBrowser: true,
+    maxRetries: 0,
+  });
 }
 
 function translate(e) {
   if (!sdk || e instanceof ApiError) return e;
   if (e instanceof sdk.APIUserAbortError)
     return new ApiError("Stopped.", { kind: "aborted" });
-  if (
-    e instanceof sdk.AuthenticationError ||
-    e instanceof sdk.PermissionDeniedError
-  )
+  if (e instanceof sdk.AuthenticationError)
     return new ApiError(e.message, { status: e.status, kind: "key" });
   if (e instanceof sdk.RateLimitError)
-    return new ApiError(e.message, { status: 429, kind: "quota" });
+    return new ApiError(e.message, {
+      status: 429,
+      kind: kindOf(429, e.message),
+    });
   if (e instanceof sdk.APIConnectionError)
     return new ApiError("Couldn't reach Anthropic. Check your connection.", {
       kind: "network",
@@ -55,7 +61,7 @@ async function generate({ key, model, system, turns, schema, signal }) {
   try {
     const anthropic = await client(key);
     if (!limits.has(model)) {
-      const info = await anthropic.models.retrieve(model);
+      const info = await anthropic.models.retrieve(model, { signal });
       limits.set(model, info.max_tokens || 16000);
     }
     const params = {
@@ -76,13 +82,23 @@ async function generate({ key, model, system, turns, schema, signal }) {
         });
       } catch (e) {
         // A model without structured outputs: the prompt still asks for JSON.
-        if (!(e instanceof sdk.BadRequestError)) throw e;
+        // Any other 400 (a prompt that is too long, say) would fail again.
+        if (
+          !(e instanceof sdk.BadRequestError) ||
+          !/output_config|schema|format/i.test(e.message)
+        )
+          throw e;
         message = await run({});
       }
     } else message = await run({});
 
     if (message.stop_reason === "refusal")
       throw new ApiError("Claude declined this request.", { kind: "blocked" });
+    if (
+      message.stop_reason === "max_tokens" ||
+      message.stop_reason === "model_context_window_exceeded"
+    )
+      throw cutoff();
     const text = message.content
       .filter(b => b.type === "text")
       .map(b => b.text)

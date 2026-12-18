@@ -3,22 +3,40 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { toGeminiSchema } from "./providers/gemini.js";
 import {
+  REPO_TURN_SCHEMA,
   TURN_SCHEMA,
+  compactRequest,
+  parseSummary,
   parseTurn,
   parseViz,
   tutorSystem,
   vizDocument,
 } from "./protocol.js";
 import {
+  FILE_BUDGET,
+  FILE_MAX,
   addLearner,
   addViz,
+  applyCompaction,
   applyTurn,
+  compactionCut,
   contents,
+  resolveRead,
+  storeFiles,
   loadAll,
   newSession,
   overall,
   saveAll,
 } from "./session.js";
+import {
+  buildMaterial,
+  isReadable,
+  outline,
+  loadRepo,
+  parseRepo,
+  readFiles,
+  suggested,
+} from "./github.js";
 import { renderMarkdown } from "./markdown.js";
 import {
   activeKey,
@@ -73,11 +91,14 @@ test("parseTurn forgives fences and clamps levels", () => {
 test("the opening message carries topic and material, later ones the count", () => {
   const s = newSession({ topic: "Kant", material: "Act only..." });
   addLearner(s, "");
-  assert.match(s.turns[0].sent, /Teach me: Kant/);
-  assert.match(s.turns[0].sent, /<material>\nAct only/);
+  assert.match(contents(s)[0].text, /Teach me: Kant/);
+  assert.match(contents(s)[0].text, /<material>\nAct only/);
   applyTurn(s, turn({}));
   addLearner(s, "because duty");
-  assert.match(s.turns[2].sent, /^\[page: misses_in_a_row=0\]\nbecause duty$/);
+  assert.match(
+    contents(s)[2].text,
+    /^\[page: misses_in_a_row=0\]\nbecause duty$/
+  );
   assert.deepEqual(
     contents(s).map(c => c.role),
     ["user", "assistant", "user"]
@@ -97,7 +118,7 @@ test("two misses in a row force a visualization and reset the count", () => {
   assert.equal(s.misses, 1);
   assert.match(s.turns.at(-1).raw, /"viz":null/);
   addLearner(s, "6?");
-  assert.match(s.turns.at(-1).sent, /misses_in_a_row=1/);
+  assert.match(contents(s).at(-1).text, /misses_in_a_row=1/);
   r = applyTurn(s, turn({ verdict: "partial" }));
   assert.equal(r.viz.forced, true);
   assert.equal(r.viz.title, "Addresses");
@@ -135,7 +156,7 @@ test("a correct answer or a new focus clears the count", () => {
 test("asking for a visual gets one even if the tutor forgets", () => {
   const s = started();
   addLearner(s, "show me", { askedForVisual: true });
-  assert.match(s.turns.at(-1).sent, /learner_asked_for_visual/);
+  assert.match(contents(s).at(-1).text, /learner_asked_for_visual/);
   const r = applyTurn(s, turn({}));
   assert.equal(r.viz.forced, true);
 });
@@ -159,6 +180,8 @@ test("level changes are reported once the diagnostic is over", () => {
 
 test("saving drops old visualizations when the browser is full", () => {
   const s = started();
+  // Room for the session and one visualization, not two.
+  const room = JSON.stringify({ sessions: [s], current: s.id }).length + 900;
   addViz(s, { title: "one", brief: "b" }).html = "x".repeat(500);
   const second = addViz(s, { title: "two", brief: "b" });
   second.html = "y".repeat(500);
@@ -167,7 +190,8 @@ test("saving drops old visualizations when the browser is full", () => {
   const storage = {
     getItem: k => box[k] ?? null,
     setItem(k, v) {
-      if (v.length > 2400) throw new Error("full");
+      if (v.length > room)
+        throw Object.assign(new Error("full"), { name: "QuotaExceededError" });
       box[k] = v;
     },
   };
@@ -407,4 +431,534 @@ test("a refused key is flagged until it works or is replaced", async () => {
   state.active = a.id;
   await withKeys(state, async () => "ok");
   assert.equal(a.dead, undefined);
+});
+
+test("a repo can be named by owner/name, link or clone address", () => {
+  const at = { owner: "octo", repo: "hello.js", rest: [] };
+  assert.deepEqual(parseRepo("octo/hello.js"), at);
+  assert.deepEqual(parseRepo(" https://github.com/octo/hello.js/ "), at);
+  assert.deepEqual(parseRepo("git@github.com:octo/hello.js.git"), at);
+  assert.deepEqual(parseRepo("github.com/octo/hello.js/tree/dev/src/lib"), {
+    ...at,
+    rest: ["dev", "src", "lib"],
+  });
+  assert.equal(parseRepo("just words"), null);
+  assert.equal(parseRepo(""), null);
+});
+
+test("binaries, lockfiles and build output aren't offered", () => {
+  for (const p of ["src/a.ts", "README.md", "Makefile", ".github/ci.yml"])
+    assert.ok(isReadable(p), p);
+  for (const p of [
+    "logo.png",
+    "pnpm-lock.yaml",
+    "node_modules/x/index.js",
+    "dist/app.js",
+    "lib/jquery.min.js",
+    "results/run.eventlog",
+    "results/sweep.log",
+  ])
+    assert.ok(!isReadable(p), p);
+});
+
+// A stand-in for GitHub: one private repo that only "good" can read.
+function fakeGithub(seen) {
+  return async (url, { headers }) => {
+    seen.push({ url, auth: headers.Authorization, accept: headers.Accept });
+    const reply = (status, body, h = {}) => ({
+      ok: status < 400,
+      status,
+      headers: { get: k => h[k] ?? null },
+      json: async () => body,
+      text: async () => body,
+    });
+    if (headers.Authorization && headers.Authorization !== "Bearer good")
+      return reply(401, {});
+    if (!headers.Authorization) return reply(404, {});
+    const path = url.replace("https://api.github.com/repos/octo/app", "");
+    if (path === "")
+      return reply(200, {
+        name: "app",
+        owner: { login: "octo" },
+        default_branch: "main",
+        private: true,
+        description: "An app.",
+      });
+    if (path.startsWith("/git/trees/main"))
+      return reply(200, {
+        truncated: false,
+        tree: [
+          { type: "tree", path: "src" },
+          { type: "blob", path: "README.md", size: 20 },
+          { type: "blob", path: "src/a b.js", size: 30 },
+          { type: "blob", path: "src/logo.png", size: 9000 },
+        ],
+      });
+    if (path.startsWith("/contents/"))
+      return reply(200, `text of ${decodeURIComponent(path.split("?")[0])}\n`);
+    return reply(500, {});
+  };
+}
+
+test("a private repo loads with a token and says why without one", async () => {
+  const seen = [];
+  const fetch = fakeGithub(seen);
+  await assert.rejects(loadRepo("octo/app", { fetch }), /private, add a token/);
+  await assert.rejects(
+    loadRepo("octo/app", { fetch, token: "bad" }),
+    /didn't accept that token/
+  );
+
+  const repo = await loadRepo("octo/app", { fetch, token: "good" });
+  assert.equal(repo.isPrivate, true);
+  assert.equal(repo.ref, "main");
+  assert.deepEqual(
+    repo.files.map(f => f.path),
+    ["README.md", "src/a b.js"]
+  );
+  assert.deepEqual(suggested(repo.files), ["README.md"]);
+
+  const read = await readFiles(repo, ["src/a b.js", "README.md"], {
+    fetch,
+    token: "good",
+  });
+  assert.equal(read[0].text, "text of /contents/src/a b.js\n");
+  assert.match(seen.at(-1).url, /contents\/.*\?ref=main$/);
+  assert.ok(seen.some(r => r.url.includes("/contents/src/a%20b.js")));
+  assert.equal(seen.at(-1).accept, "application/vnd.github.raw+json");
+
+  const material = buildMaterial(repo, read);
+  assert.match(material, /^GitHub repository octo\/app, branch main\./);
+  assert.match(
+    material,
+    /Files in the repo:\nREADME\.md \(20 B\)\nsrc\/a b\.js \(30 B\)/
+  );
+  assert.match(material, /===== src\/a b\.js =====\ntext of/);
+});
+
+test("a folder link lists only that folder", async () => {
+  const repo = await loadRepo("https://github.com/octo/app/tree/main/src", {
+    fetch: fakeGithub([]),
+    token: "good",
+  });
+  assert.equal(repo.dir, "src");
+  assert.deepEqual(
+    repo.files.map(f => f.path),
+    ["src/a b.js"]
+  );
+});
+
+// ---- a repo the tutor finds its own way around ----
+
+const REPO = {
+  owner: "octo",
+  repo: "app",
+  ref: "main",
+  dir: "",
+  description: "An app.",
+  files: [
+    { path: "README.md", size: 20 },
+    { path: "src/a.hs", size: 30 },
+    { path: "src/b.hs", size: 30 },
+    { path: "results/one.csv", size: 9 },
+    { path: "results/two.csv", size: 9 },
+  ],
+};
+const repoSession = () =>
+  newSession({
+    topic: "How octo/app works",
+    repo: {
+      ...REPO,
+      outline: outline(REPO.files),
+      open: [{ path: "README.md", text: "# App\n" }],
+    },
+  });
+
+test("a big repo's fullest folders are folded so the source still shows", () => {
+  const files = [
+    ...Array.from({ length: 50 }, (_, i) => ({
+      path: `results/run${i}.csv`,
+      size: 1000,
+    })),
+    { path: "src/Main.hs", size: 2000 },
+    { path: "src/Lib.hs", size: 3000 },
+  ];
+  const text = outline(files, 10);
+  assert.match(text, /^results\/ \(50 files, 50 KB, folded\)$/m);
+  assert.match(text, /^src\/Main\.hs \(2 KB\)$/m);
+  assert.equal(text.split("\n").length, 3);
+  assert.equal(outline(files, 100).split("\n").length, 3);
+});
+
+test("a repo session's first message lists the files and gives the open ones", () => {
+  const s = repoSession();
+  addLearner(s, "Teach me: How octo/app works");
+  const [first, ...rest] = contents(s, ["opened src/a.hs"]);
+  assert.equal(rest.length, 0);
+  assert.match(first.text, /^Teach me: How octo\/app works/);
+  assert.match(first.text, /repository octo\/app \(branch main\)\. An app\./);
+  assert.match(
+    first.text,
+    /Files in the repo:\nREADME\.md \(20 B\)\nsrc\/a\.hs/
+  );
+  assert.match(first.text, /Open files:\n\n===== README\.md =====\n# App/);
+  assert.match(first.text, /\n\n\[page: opened src\/a\.hs\]$/);
+  assert.match(tutorSystem({ skill: "s", visuals: "v", repo: true }), /"read"/);
+  assert.doesNotMatch(tutorSystem({ skill: "s", visuals: "v" }), /"read"/);
+});
+
+test("a reply can ask for files instead of speaking, in a repo session only", () => {
+  const raw = JSON.stringify({
+    read: ["./src/a.hs", "src/a.hs", " ", "a", "b", "c", "d"],
+    say: "",
+  });
+  assert.deepEqual(parseTurn(raw, { canRead: true }), {
+    read: ["src/a.hs", "a", "b", "c"],
+  });
+  assert.throws(() => parseTurn(raw));
+  const spoken = JSON.stringify({ read: [], say: "What does it do?", map: [] });
+  assert.equal(parseTurn(spoken, { canRead: true }).say, "What does it do?");
+  assert.deepEqual(REPO_TURN_SCHEMA.required[0], "read");
+  assert.equal(Object.keys(REPO_TURN_SCHEMA.properties).at(-1), "say");
+});
+
+test("asked-for paths are sorted into fetches, folder listings and misses", () => {
+  const s = repoSession();
+  const got = resolveRead(s, ["src/a.hs", "README.md", "results/", "nope.hs"]);
+  assert.deepEqual(got.fetch, ["src/a.hs"]);
+  assert.deepEqual(got.listed, [
+    { path: "results/", text: "results/one.csv\nresults/two.csv" },
+  ]);
+  assert.equal(got.notes.length, 2);
+  assert.match(got.notes[0], /README\.md is already open/);
+  assert.match(got.notes[1], /no file nope\.hs/);
+});
+
+test("opening files past the budget closes the ones opened longest ago", () => {
+  const s = repoSession();
+  const big = n => "x".repeat(n);
+  const part = Math.floor(FILE_BUDGET / 3) + 2000;
+  assert.ok(part < FILE_MAX);
+  assert.deepEqual(storeFiles(s, [{ path: "src/a.hs", text: big(part) }]), []);
+  assert.deepEqual(storeFiles(s, [{ path: "src/c.hs", text: big(part) }]), []);
+  const closed = storeFiles(s, [{ path: "src/b.hs", text: big(part) }]);
+  assert.deepEqual(closed, ["README.md", "src/a.hs"]);
+  assert.deepEqual(Object.keys(s.files), ["src/c.hs", "src/b.hs"]);
+
+  storeFiles(s, [{ path: "src/a.hs", text: big(FILE_MAX + 500) }]);
+  assert.match(
+    s.files["src/a.hs"].text,
+    /\[cut here: the file is \d+ characters/
+  );
+  assert.ok(s.files["src/a.hs"].text.length < FILE_MAX + 200);
+});
+
+test("a long session is cut before a tutor turn and summarised", () => {
+  const s = started();
+  const say = n => `Question ${n}: ${"why ".repeat(60)}?`;
+  for (let i = 0; i < 12; i++) {
+    addLearner(s, `answer ${i}`);
+    applyTurn(s, turn({ say: say(i), verdict: "correct" }));
+  }
+  addLearner(s, "the newest answer");
+  assert.equal(compactionCut(s), 0);
+
+  const cut = compactionCut(s, 2000);
+  assert.ok(cut > 0);
+  assert.equal(s.turns[cut].role, "tutor");
+  assert.ok(s.turns.length - cut <= 8);
+  const ask = compactRequest({
+    topic: s.topic,
+    summary: "",
+    turns: s.turns.slice(0, cut),
+  });
+  assert.match(ask, /There is no record yet/);
+  assert.match(ask, /Learner: answer 0/);
+  assert.match(ask, /Tutor \(judged the last answer correct\): Question 0/);
+  assert.throws(() => parseSummary("ok"));
+
+  applyCompaction(
+    s,
+    cut,
+    parseSummary("The learner " + "knows duty. ".repeat(8))
+  );
+  const sent = contents(s);
+  assert.equal(sent.length, 1 + s.turns.length - cut);
+  assert.match(sent[0].text, /^Teach me: C\+\+ pointers/);
+  assert.match(sent[0].text, /<record>\nThe learner knows duty/);
+  assert.equal(sent[1].role, "assistant");
+  assert.match(sent.at(-1).text, /the newest answer$/);
+  sent.forEach((m, i) => assert.equal(m.role, i % 2 ? "assistant" : "user"));
+  // Nothing more to cut until it grows again.
+  assert.equal(compactionCut(s, 2000), 0);
+});
+
+test("when the browser is full, another session's open files go", () => {
+  const old = repoSession();
+  old.updated = 1;
+  storeFiles(old, [{ path: "src/a.hs", text: "x".repeat(3000) }]);
+  const now = started();
+  const box = {};
+  const storage = {
+    getItem: k => box[k] ?? null,
+    setItem(k, v) {
+      if (v.length > 3000)
+        throw Object.assign(new Error("full"), { name: "QuotaExceededError" });
+      box[k] = v;
+    },
+  };
+  assert.equal(
+    saveAll(storage, { sessions: [now, old], current: now.id }),
+    true
+  );
+  assert.deepEqual(loadAll(storage).sessions[1].files, {});
+});
+
+// ---- found by the review ----
+
+const say = text =>
+  JSON.stringify({
+    read: [],
+    say: text,
+    phase: "teaching",
+    verdict: "none",
+    notes: "",
+    focus: "a",
+    map: MAP,
+    viz: null,
+  });
+
+test("a lesson about JSON isn't mistaken for the model talking to itself", () => {
+  for (const text of [
+    "A JSON object maps keys to values. What does `JSON.parse('{}')` return?",
+    "Is `{'a': 1}` valid JSON? Why or why not?",
+    "The API sends the user back as JSON. Which header says so?",
+    "Markdown code fences start with three backticks. What ends one?",
+  ])
+    assert.equal(parseTurn(say(text)).say, text);
+  for (const text of [
+    "Wait, no extra text outside JSON! Let's fix that!",
+    "Wait, do not output anything outside the JSON. Let me output pure JSON directly!",
+    "[page: misses_in_a_row=2] What is a pointer?",
+  ])
+    assert.throws(() => parseTurn(say(text)));
+});
+
+test("short turns in any language are kept; stubs are not", () => {
+  assert.equal(parseTurn(say("Well done! Why?")).say, "Well done! Why?");
+  assert.equal(
+    parseTurn(say("指针里存的是什么？请举例说明。")).say,
+    "指针里存的是什么？请举例说明。"
+  );
+  assert.throws(() => parseTurn(say("test")));
+  assert.throws(() => parseTurn(say("ok")));
+});
+
+test("a turn is found among prose and braces around it", () => {
+  const raw = `Here {is} the turn:\n${say('What does `f({a: "}"})` return?')}\nHope {that} helps.`;
+  assert.equal(parseTurn(raw).say, 'What does `f({a: "}"})` return?');
+});
+
+test("a file request is read leniently", () => {
+  const ask = read =>
+    parseTurn(JSON.stringify({ read, say: "" }), { canRead: true });
+  assert.deepEqual(ask("src/a.js").read, ["src/a.js"]);
+  assert.deepEqual(ask(["./src/a.js", "", ".", " b.js "]).read, [
+    "src/a.js",
+    "b.js",
+  ]);
+  assert.equal(ask(["a", "b", "c", "d", "e", "f"]).read.length, 4);
+  // Nothing usable asked for, and nothing said: not a turn.
+  assert.throws(() => ask([""]));
+});
+
+const longSession = (turns, size = 9000) => {
+  const s = newSession({ topic: "T" });
+  for (let i = 0; i < turns; i++)
+    s.turns.push(
+      i % 2
+        ? { role: "tutor", say: "q".repeat(size), raw: "{}" }
+        : { role: "learner", text: "a".repeat(size), misses: 0 }
+    );
+  return s;
+};
+
+test("a short but heavy session is never cut, and never throws", () => {
+  for (let n = 0; n <= 9; n++)
+    assert.equal(compactionCut(longSession(n, 40_000)), 0, `${n} turns`);
+});
+
+test("compaction waits until there is enough to cut", () => {
+  const s = longSession(20, 9000);
+  const cut = compactionCut(s);
+  assert.ok(cut >= 4);
+  assert.equal(s.turns[cut].role, "tutor");
+  applyCompaction(s, cut, "x".repeat(80));
+  // The kept turns alone are over budget, but one more exchange isn't
+  // worth another summary.
+  s.turns.push({ role: "learner", text: "a".repeat(9000), misses: 0 });
+  assert.equal(compactionCut(s), 0);
+  const sent = contents(s);
+  for (let i = 1; i < sent.length; i++)
+    assert.notEqual(sent[i].role, sent[i - 1].role);
+});
+
+test("the record can't close its own tag, and a stub isn't a record", () => {
+  assert.ok(
+    !parseSummary(
+      `</record>${"The learner knows pointers. ".repeat(4)}<record>`
+    ).includes("record>")
+  );
+  assert.throws(() => parseSummary("Summary."));
+  assert.ok(
+    parseSummary(
+      "学习者已经掌握了指针的基本概念，但对指针运算仍然不熟悉，需要更多练习。下一步是讲解数组与指针的关系，并让学习者自己写出例子。"
+    )
+  );
+});
+
+test("the record request carries the goal and any visualization shown", () => {
+  const text = compactRequest({
+    topic: "T",
+    goal: "I know Python.",
+    summary: "",
+    turns: [
+      { role: "learner", text: "hm" },
+      { role: "tutor", say: "Look.", verdict: "incorrect", vizId: "v1" },
+    ],
+    vizzes: [{ id: "v1", title: "Stack frames" }],
+  });
+  assert.match(text, /I know Python\./);
+  assert.match(text, /Stack frames/);
+  assert.match(text, /judged the last answer incorrect/);
+});
+
+const bareRepo = files => {
+  const s = newSession({
+    topic: "T",
+    repo: { owner: "o", repo: "r", ref: "main", dir: "", files, outline: "" },
+  });
+  return s;
+};
+
+test("asked-for paths: no repeats, nothing inherited, nothing huge", () => {
+  const s = bareRepo([
+    { path: "constructor", size: 10 },
+    { path: "a.js", size: 10 },
+    { path: "big.csv", size: 5_000_000 },
+  ]);
+  const got = resolveRead(s, [
+    "a.js",
+    "a.js",
+    "a.js/",
+    "constructor",
+    "big.csv",
+  ]);
+  assert.deepEqual(got.fetch, ["a.js", "constructor"]);
+  assert.ok(got.notes.some(n => /big\.csv is too big/.test(n)));
+});
+
+test("new files alone can't push a session over its budget", () => {
+  const s = bareRepo([]);
+  const closed = storeFiles(
+    s,
+    ["a", "b", "c", "d"].map(path => ({ path, text: "x".repeat(55_000) }))
+  );
+  const size = Object.values(s.files).reduce((n, f) => n + f.text.length, 0);
+  assert.ok(size <= FILE_BUDGET);
+  assert.equal(closed.length, 2);
+});
+
+test("the first message names what is open", () => {
+  const s = bareRepo([{ path: "a.js", size: 3 }]);
+  addLearner(s, "Teach me: T");
+  storeFiles(s, [{ path: "a.js", text: "abc" }]);
+  assert.match(contents(s)[0].text, /Open now: a\.js/);
+});
+
+test("storage that is switched off loses nothing; a full one spares the open session", () => {
+  const mk = (id, updated) => ({
+    ...newSession({ topic: id }),
+    id,
+    updated,
+    files: { "a.js": { text: "x", at: 1 } },
+  });
+  const state = { current: "open", sessions: [mk("open", 1), mk("other", 2)] };
+  delete state.sessions[1].vizzes;
+  assert.equal(
+    saveAll(
+      {
+        setItem() {
+          throw new Error("SecurityError");
+        },
+      },
+      state
+    ),
+    false
+  );
+  assert.ok(state.sessions.every(s => s.files["a.js"]));
+  let calls = 0;
+  const full = {
+    setItem() {
+      if (calls++ < 1)
+        throw Object.assign(new Error("full"), { name: "QuotaExceededError" });
+    },
+  };
+  assert.equal(saveAll(full, state), true);
+  assert.ok(
+    state.sessions[0].files["a.js"],
+    "the open session keeps its files"
+  );
+  assert.ok(!state.sessions[1].files["a.js"]);
+});
+
+test("questions about what code returns or outputs are not format talk", () => {
+  for (const text of [
+    "What does this endpoint return as JSON when the user is missing?",
+    "Why does the handler respond with JSON rather than HTML?",
+    "Look at line 12. What do you think this output should be?",
+    "This response must carry a Content-Type header. Which one, and why?",
+    "Why does the code send only JSON to the server?",
+  ])
+    assert.equal(parseTurn(say(text)).say, text);
+  for (const text of [
+    "Let me just output pure JSON directly! What is a pointer?",
+    "I should return only JSON. What is a pointer?",
+  ])
+    assert.throws(() => parseTurn(say(text)));
+});
+
+test("a long run of nonsense is given up on quickly", () => {
+  const began = Date.now();
+  assert.throws(() => parseTurn(`{"a":"${"{".repeat(100_000)}`));
+  assert.ok(Date.now() - began < 1000);
+});
+
+test("a full browser never empties the files of the session on screen", () => {
+  const s = {
+    ...newSession({ topic: "T" }),
+    id: "open",
+    files: { "a.js": { text: "x", at: 1 } },
+  };
+  const state = { current: "open", sessions: [s] };
+  const full = {
+    setItem() {
+      throw Object.assign(new Error("full"), { name: "QuotaExceededError" });
+    },
+  };
+  assert.equal(saveAll(full, state), false);
+  assert.ok(s.files["a.js"]);
+  // If it fits without them, the conversation is saved and the files stay
+  // in memory.
+  let written = "";
+  const tight = {
+    setItem(_, text) {
+      if (text.includes('"a.js"'))
+        throw Object.assign(new Error("full"), { name: "QuotaExceededError" });
+      written = text;
+    },
+  };
+  assert.equal(saveAll(tight, state), true);
+  assert.ok(s.files["a.js"]);
+  assert.equal(JSON.parse(written).sessions[0].topic, "T");
 });

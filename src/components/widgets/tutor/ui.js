@@ -15,11 +15,24 @@ import {
   tryOrder,
   withKeys,
 } from "./keys.js";
+import {
+  MAX_BYTES,
+  buildMaterial,
+  bytes,
+  loadRepo,
+  outline,
+  readFiles,
+  suggested,
+} from "./github.js";
 import { renderMarkdown } from "./markdown.js";
 import {
+  COMPACT_SYSTEM,
+  REPO_TURN_SCHEMA,
   TURN_SCHEMA,
   VIZ_SYSTEM,
+  compactRequest,
   isBrokenSay,
+  parseSummary,
   parseTurn,
   parseViz,
   tutorSystem,
@@ -30,17 +43,24 @@ import {
   LEVELS,
   addLearner,
   addViz,
+  applyCompaction,
   applyTurn,
+  compactionCut,
   contents,
   dropLastLearner,
   loadAll,
   newSession,
+  resolveRead,
+  storeFiles,
   overall,
   recentExchange,
   saveAll,
 } from "./session.js";
 
 const SYSTEM = tutorSystem({ skill, visuals });
+const REPO_SYSTEM = tutorSystem({ skill, visuals, repo: true });
+/** How many times one reply may go back for more files. */
+const READ_ROUNDS = 3;
 const TARGET = 4;
 
 const STARTERS = [
@@ -118,6 +138,7 @@ export function mountTutor(root) {
   }
   let session = store.sessions.find(s => s.id === store.current) || null;
   let busy = false;
+  let working = ""; // what is happening while the learner waits
   let abort = null;
   let failure = null; // { message, retry }
   let tab = "map"; // stage: "map" | "viz"
@@ -129,10 +150,16 @@ export function mountTutor(root) {
 
   const keys = loadKeys(localStorage);
   const ready = () => tryOrder(keys).length > 0;
-  let notice = ""; // a line under the chat after a change of key
+  let notice = ""; // a line under the chat: a change of key, a file that wouldn't open
+  let noticeAction = null; // { label, run }: a button beside it
+  let unsaved = false; // the browser's storage is full
+  const say = (text = "", action = null) => {
+    notice = text;
+    noticeAction = action;
+  };
   const save = () => {
     store.current = session?.id || null;
-    saveAll(localStorage, store);
+    unsaved = !saveAll(localStorage, store);
   };
   const math = (tex, display) =>
     katex
@@ -164,8 +191,12 @@ export function mountTutor(root) {
 
     async function fetchModels(entry) {
       const p = provider(entry.provider);
+      // The key can be replaced while its check is on the way; an answer
+      // about the old key says nothing about the new one.
+      const asked = entry.key;
       try {
-        const models = await p.listModels(entry.key);
+        const models = await p.listModels(asked);
+        if (entry.key !== asked) return;
         lists.set(entry.id, models);
         if (entry.dead || !models.some(m => m.id === entry.model)) {
           delete entry.dead;
@@ -174,13 +205,20 @@ export function mountTutor(root) {
           persist();
         }
       } catch (e) {
+        if (entry.key !== asked) return;
         lists.set(entry.id, refused(p, e));
-        if (e.kind === "key" && !entry.dead) {
+        // A key already known to be dead, refused again: the card is
+        // right as it stands, and redrawing it could swallow a tap on its
+        // Replace button.
+        if (e.kind === "key" && entry.dead) return;
+        if (e.kind === "key") {
           entry.dead = true;
           persist();
         }
       }
-      if (dialog.open) draw();
+      // Closed and opened again since: that dialog has its own cards, and
+      // this answer mustn't draw the old ones over them.
+      if (dialog.open && list.isConnected) draw();
     }
 
     // The paste fields are made once, so a redraw doesn't wipe what's typed.
@@ -197,11 +235,29 @@ export function mountTutor(root) {
       ])
     );
 
-    async function addFor(p, button) {
+    const forms = new Map(
+      PROVIDERS.map(p => {
+        const button = h("button.st-btn", { type: "submit" });
+        const form = h(
+          "form.st-prov-add",
+          {
+            onsubmit: e => {
+              e.preventDefault();
+              addFor(p);
+            },
+          },
+          fields.get(p.id),
+          button
+        );
+        return [p.id, { form, button }];
+      })
+    );
+
+    async function addFor(p) {
       const field = fields.get(p.id);
       const value = field.value.trim();
       if (!value) return field.focus();
-      button.disabled = true;
+      if (notes.get(p.id) === "Checking…") return;
       notes.set(p.id, "Checking…");
       draw();
       try {
@@ -233,22 +289,11 @@ export function mountTutor(root) {
         h("strong", null, p.name),
         p.company === p.name ? null : h("span", null, p.company)
       );
-      const button = h(
-        "button.st-btn",
-        { type: "submit" },
-        entry ? "Replace" : "Add"
-      );
-      const form = h(
-        "form.st-prov-add",
-        {
-          onsubmit: e => {
-            e.preventDefault();
-            addFor(p, button);
-          },
-        },
-        fields.get(p.id),
-        button
-      );
+      // The form is made once and moved from card to card: a tap that
+      // lands while the cards are being redrawn still reaches it.
+      const { form, button } = forms.get(p.id);
+      button.textContent = entry ? "Replace" : "Add";
+      button.disabled = notes.get(p.id) === "Checking…";
       const remove = entry
         ? h(
             "button.st-link",
@@ -356,7 +401,11 @@ export function mountTutor(root) {
     }
 
     function draw() {
+      // Redrawing moves the key fields, which drops the cursor out of one
+      // being typed in; put it back.
+      const at = document.activeElement;
       list.replaceChildren(...PROVIDERS.map(card));
+      if (at !== document.activeElement && list.contains(at)) at.focus();
       auto.parentElement.hidden = keys.keys.length < 2;
       done.textContent = then && !ready() ? "Cancel" : "Done";
     }
@@ -403,6 +452,300 @@ export function mountTutor(root) {
     for (const entry of keys.keys) fetchModels(entry);
   }
 
+  // ---- loading a repo ----
+
+  const TOKEN_KEY = "tutor:github";
+  const SHOWN = 300; // rows drawn at once; the filter reaches the rest
+  const repoDialog = h("dialog.st-dialog.st-repo");
+  // Find a repo, tick the files to learn from, and they become the material.
+  function openRepo() {
+    let repo = null;
+    let picked = new Set();
+    let filter = "";
+    let loading = false;
+    let problem = "";
+
+    const where = h("input.st-input", {
+      placeholder: "owner/name or a github.com link",
+      autocomplete: "off",
+      spellcheck: false,
+      "aria-label": "Repository",
+    });
+    const token = h("input.st-input", {
+      type: "password",
+      value: localStorage.getItem(TOKEN_KEY) || "",
+      placeholder: "Token (github_pat_…)",
+      autocomplete: "off",
+      spellcheck: false,
+      "aria-label": "GitHub token",
+    });
+    const find = h("input.st-input", {
+      type: "search",
+      placeholder: "Filter files",
+      "aria-label": "Filter files",
+      oninput: e => {
+        filter = e.target.value.trim().toLowerCase();
+        drawFiles();
+      },
+    });
+    const status = h("p.st-hint", { role: "status" });
+    const files = h("ul.st-files");
+    const total = h("p.st-repo-total");
+    const load = h("button.st-btn", { type: "submit" }, "Load");
+    const use = h("button.st-btn.st-primary", { type: "button" }, "Use repo");
+    const browse = h("input", {
+      type: "checkbox",
+      checked: true,
+      onchange: () => drawTotal(),
+    });
+    const body = h(
+      "div.st-repo-body",
+      { hidden: true },
+      h(
+        "label.st-check",
+        null,
+        browse,
+        "Let the tutor open files itself as it needs them"
+      ),
+      find,
+      files,
+      total
+    );
+    const auth = () => token.value.trim();
+    const size = () =>
+      repo.files.reduce((n, f) => n + (picked.has(f.path) ? f.size : 0), 0);
+
+    function drawTotal() {
+      const n = size();
+      const over = n > MAX_BYTES;
+      const to = activeKey(keys)
+        ? provider(activeKey(keys).provider).company
+        : "your model provider";
+      const count = `${picked.size} ${picked.size === 1 ? "file" : "files"}, ${bytes(n)}`;
+      total.className = over ? "st-repo-total st-prov-bad" : "st-repo-total";
+      total.textContent = over
+        ? `${bytes(n)} ticked, over the ${bytes(MAX_BYTES)} a session starts with. Untick some.`
+        : browse.checked
+          ? `${picked.size ? `Starts with ${count}.` : "Starts with nothing open."} The tutor opens the rest when it needs them. What it opens goes to ${to} with every message.`
+          : picked.size
+            ? `${count} of ${bytes(MAX_BYTES)}. They go to ${to} with every message.`
+            : "Tick the files to learn from.";
+      use.textContent = loading
+        ? "Fetching…"
+        : browse.checked
+          ? "Use repo"
+          : "Use files";
+      use.disabled = loading || over || (!picked.size && !browse.checked);
+    }
+
+    function drawFiles() {
+      const match = repo.files.filter(
+        f => !filter || f.path.toLowerCase().includes(filter)
+      );
+      files.replaceChildren(
+        ...match.slice(0, SHOWN).map(f =>
+          h(
+            "li",
+            null,
+            h(
+              "label",
+              null,
+              h("input", {
+                type: "checkbox",
+                checked: picked.has(f.path),
+                onchange: e => {
+                  if (e.target.checked) picked.add(f.path);
+                  else picked.delete(f.path);
+                  drawTotal();
+                },
+              }),
+              h("span.st-file-path", null, f.path),
+              h("span.st-file-size", null, bytes(f.size))
+            )
+          )
+        ),
+        ...(match.length > SHOWN
+          ? [
+              h(
+                "li.st-files-more",
+                null,
+                `${match.length - SHOWN} more. Filter to find them.`
+              ),
+            ]
+          : !match.length
+            ? [h("li.st-files-more", null, "No files match.")]
+            : [])
+      );
+      drawTotal();
+    }
+
+    function draw() {
+      load.disabled = loading;
+      load.textContent = loading && !repo ? "Loading…" : "Load";
+      status.textContent = problem;
+      status.className = problem ? "st-prov-bad" : "st-hint";
+      body.hidden = !repo;
+      if (repo) {
+        if (!problem)
+          status.textContent = `${repo.owner}/${repo.repo}${repo.isPrivate ? " (private)" : ""}, ${repo.files.length} readable files on ${repo.ref}.${repo.cut ? " The repo is too big for GitHub to list in full." : ""}`;
+        drawFiles();
+      } else use.disabled = true;
+    }
+
+    async function run(work) {
+      loading = true;
+      problem = "";
+      draw();
+      try {
+        await work();
+      } catch (e) {
+        problem = e?.message || "Something went wrong.";
+      }
+      loading = false;
+      if (repoDialog.open) draw();
+    }
+
+    const onLoad = e => {
+      e.preventDefault();
+      if (!where.value.trim()) return where.focus();
+      repo = null;
+      run(async () => {
+        const found = await loadRepo(where.value, { token: auth() });
+        // Keep the token only once GitHub has taken it. An empty field
+        // leaves a saved one alone: loading a public repo shouldn't cost
+        // the learner their token.
+        if (auth()) localStorage.setItem(TOKEN_KEY, auth());
+        picked = new Set(suggested(found.files));
+        filter = find.value = "";
+        repo = found;
+      });
+    };
+
+    use.onclick = () =>
+      run(async () => {
+        const paths = repo.files.map(f => f.path).filter(p => picked.has(p));
+        const read = await readFiles(repo, paths, { token: auth() });
+        // Closed while fetching: the learner changed their mind.
+        if (!repoDialog.open) return;
+        if (browse.checked) {
+          homeDraft.repo = {
+            owner: repo.owner,
+            repo: repo.repo,
+            ref: repo.ref,
+            dir: repo.dir,
+            description: repo.description,
+            files: repo.files,
+            outline: outline(repo.files),
+            open: read,
+          };
+        } else {
+          homeDraft.repo = null;
+          homeDraft.material = buildMaterial(repo, read);
+        }
+        if (!homeDraft.topic.trim())
+          homeDraft.topic = `How ${repo.owner}/${repo.repo} works`;
+        repoDialog.close();
+        render();
+      });
+
+    repoDialog.replaceChildren(
+      h("h2", null, "Load from GitHub"),
+      h("form.st-prov-add", { onsubmit: onLoad }, where, load),
+      h(
+        "details.st-repo-token",
+        { open: Boolean(auth()) },
+        h("summary", null, "Private repo? Add a token"),
+        token,
+        h(
+          "p.st-hint",
+          null,
+          "Use a fine-grained token limited to this repo, with read-only Contents access. It stays in this browser and goes only to GitHub. ",
+          h(
+            "a",
+            {
+              href: "https://github.com/settings/personal-access-tokens/new",
+              target: "_blank",
+              rel: "noopener",
+            },
+            "Create a token"
+          )
+        )
+      ),
+      status,
+      body,
+      h(
+        "div.st-row",
+        null,
+        h("span.st-grow"),
+        h(
+          "button.st-btn",
+          { type: "button", onclick: () => repoDialog.close() },
+          "Cancel"
+        ),
+        use
+      )
+    );
+    draw();
+    repoDialog.showModal();
+  }
+
+  // Add or change the GitHub token from inside a session, for when a file
+  // won't open.
+  function openToken() {
+    const field = h("input.st-input", {
+      type: "password",
+      value: localStorage.getItem(TOKEN_KEY) || "",
+      placeholder: "Token (github_pat_…)",
+      autocomplete: "off",
+      spellcheck: false,
+      "aria-label": "GitHub token",
+    });
+    repoDialog.replaceChildren(
+      h("h2", null, "GitHub token"),
+      h(
+        "form.st-prov-add",
+        {
+          onsubmit: e => {
+            e.preventDefault();
+            const value = field.value.trim();
+            if (value) localStorage.setItem(TOKEN_KEY, value);
+            else localStorage.removeItem(TOKEN_KEY);
+            say();
+            repoDialog.close();
+            render();
+          },
+        },
+        field,
+        h("button.st-btn.st-primary", { type: "submit" }, "Save")
+      ),
+      h(
+        "p.st-hint",
+        null,
+        "A private repo needs a fine-grained token with read-only Contents access. It stays in this browser and goes only to GitHub. Leave the box empty to forget a saved one. ",
+        h(
+          "a",
+          {
+            href: "https://github.com/settings/personal-access-tokens/new",
+            target: "_blank",
+            rel: "noopener",
+          },
+          "Create a token"
+        )
+      ),
+      h(
+        "div.st-row",
+        null,
+        h("span.st-grow"),
+        h(
+          "button.st-btn",
+          { type: "button", onclick: () => repoDialog.close() },
+          "Cancel"
+        )
+      )
+    );
+    repoDialog.showModal();
+  }
+
   // ---- talking to the model ----
 
   function explain(e) {
@@ -439,69 +782,222 @@ export function mountTutor(root) {
             `${provider(x.entry.provider).name} ${x.kind === "quota" ? "hit its limit" : "was refused"}`
         )
         .join(", ");
-      notice = `${why}. Now using ${provider(entry.provider).name}.`;
+      say(`${why}. Now using ${provider(entry.provider).name}.`);
     }
     return value;
   }
 
+  // The learner can leave for the topic list, or another session, while a
+  // reply is on its way. Everything here works on the session it started
+  // with ("owner"), and only touches the screen if that one is still open.
   async function reply() {
+    if (busy) return;
+    const owner = session;
+    const mine = new AbortController();
+    const shown = () => owner === session;
+    const status = text => {
+      if (!shown() || abort !== mine) return;
+      working = text;
+      render();
+    };
     busy = true;
     failure = null;
-    abort = new AbortController();
+    abort = mine;
     render();
     try {
+      const repo = Boolean(owner.repo);
+      await compactIfLong(owner, mine.signal, status);
       let turn;
-      for (let attempt = 0; ; attempt++) {
+      let notes = [];
+      const opened = [];
+      // One reply that can't be used is asked for again, once.
+      let again = "";
+      for (let round = 0, bad = 0; ;) {
+        // After a few rounds of opening files, the tutor has to speak.
+        const last = round >= READ_ROUNDS;
         const raw = await request({
-          system: SYSTEM,
-          turns: contents(session),
-          schema: TURN_SCHEMA,
-          signal: abort.signal,
+          system: repo ? REPO_SYSTEM : SYSTEM,
+          turns: contents(owner, [
+            ...notes,
+            ...(last
+              ? [
+                  "no more files can be opened for this reply: speak to the learner now",
+                ]
+              : []),
+            // Asked a second time, say what was wrong with the first.
+            ...(again
+              ? [
+                  `your last reply could not be used (${again}): send the JSON object alone, with your message to the learner in "say"`,
+                ]
+              : []),
+          ]),
+          schema: repo ? REPO_TURN_SCHEMA : TURN_SCHEMA,
+          signal: mine.signal,
         });
+        let got;
         try {
-          turn = parseTurn(raw);
-          break;
+          got = parseTurn(raw, { canRead: repo && !last });
+          again = "";
         } catch (e) {
-          if (attempt) throw e;
+          // On the last round a request for more files reads as an empty
+          // message; say what it really was.
+          let reading = false;
+          if (last)
+            try {
+              reading = Boolean(parseTurn(raw, { canRead: true }).read);
+            } catch {
+              /* not a request for files either */
+            }
+          if (bad++)
+            throw reading
+              ? new Error(
+                  "The tutor kept opening files instead of answering. Try again."
+                )
+              : e;
+          again = reading
+            ? "it asked for files, and no more can be opened"
+            : String(e?.message || "it could not be read")
+                .replace(/\.$/, "")
+                .toLowerCase();
+          continue;
         }
+        if (!got.read) {
+          turn = got;
+          break;
+        }
+        round++;
+        const went = await openFiles(owner, got.read, mine.signal, status);
+        notes = [...notes, ...went.notes];
+        opened.push(...went.opened);
+        if (went.trouble && shown())
+          say(went.trouble.text, went.trouble.action);
+        // What was fetched is kept even if the reply never comes.
+        save();
       }
       await needMath(turn.say);
-      const result = applyTurn(session, turn);
+      // Loading the maths can't be interrupted; if the learner stopped or
+      // left meanwhile, this reply is no longer wanted.
+      if (mine.signal.aborted)
+        throw new ApiError("Stopped.", { kind: "aborted" });
+      const result = applyTurn(owner, turn);
+      if (opened.length) result.entry.opened = [...new Set(opened)];
       if (result.viz) {
-        const viz = addViz(session, result.viz);
-        vizAt = session.vizzes.length - 1;
-        tab = "viz";
-        buildViz(viz);
+        const viz = addViz(owner, result.viz);
+        if (shown()) {
+          vizAt = owner.vizzes.length - 1;
+          tab = "viz";
+        }
+        buildViz(viz, undefined, owner);
       }
     } catch (e) {
-      if (e.kind !== "aborted") failure = { message: explain(e), retry: reply };
-      else {
+      if (e?.kind !== "aborted") {
+        if (shown()) failure = { message: explain(e), retry: reply };
+      } else if (shown()) {
         // Stopped: give the learner their words back to edit.
-        const last = session.turns[session.turns.length - 1];
-        if (session.turns.length > 1 && last?.role === "learner") {
-          dropLastLearner(session);
+        const last = owner.turns[owner.turns.length - 1];
+        if (owner.turns.length > 1 && last?.role === "learner") {
+          dropLastLearner(owner);
           draft = last.text;
         }
       }
     }
-    busy = false;
-    abort = null;
+    // A newer reply, or the way out to the topic list, owns these by now.
+    if (abort === mine) {
+      busy = false;
+      working = "";
+      abort = null;
+    }
     save();
     render();
   }
 
-  async function buildViz(viz, bug) {
+  // Once the conversation is long, swap its older part for a record of it.
+  // If that fails the session simply carries on at full length.
+  async function compactIfLong(owner, signal, status) {
+    try {
+      const cut = compactionCut(owner);
+      if (!cut) return;
+      status("Tidying up a long conversation");
+      const raw = await request({
+        system: COMPACT_SYSTEM,
+        turns: [
+          {
+            role: "user",
+            text: compactRequest({
+              topic: owner.topic,
+              goal: owner.goal,
+              summary: owner.summary,
+              turns: owner.turns.slice(owner.compactedTo || 0, cut),
+              vizzes: owner.vizzes,
+            }),
+          },
+        ],
+        signal,
+      });
+      applyCompaction(owner, cut, parseSummary(raw));
+      save();
+    } catch (e) {
+      if (e?.kind === "aborted") throw e;
+    }
+    status("");
+  }
+
+  // Fetch the files the tutor asked for. Returns what to tell it, the
+  // paths that are now open, and what to tell the learner if any failed.
+  async function openFiles(owner, paths, signal, status) {
+    const { fetch, notes, listed } = resolveRead(owner, paths);
+    const got = [...listed];
+    let trouble = null;
+    if (fetch.length) {
+      status(`Reading ${fetch.map(p => p.split("/").pop()).join(", ")}`);
+      const token = localStorage.getItem(TOKEN_KEY) || "";
+      const results = await Promise.allSettled(
+        fetch.map(p => readFiles(owner.repo, [p], { token, signal }))
+      );
+      const failed = [];
+      results.forEach((r, i) => {
+        if (r.status === "fulfilled") return got.push(r.value[0]);
+        if (r.reason?.kind === "aborted" || signal.aborted)
+          throw new ApiError("Stopped.", { kind: "aborted" });
+        notes.push(`could not open ${fetch[i]}`);
+        failed.push({ path: fetch[i], e: r.reason });
+      });
+      if (failed.length) {
+        const why = [
+          ...new Set(
+            failed.map(f => f.e?.message || "It couldn't be fetched.")
+          ),
+        ];
+        // A private repo answers "no such file" when the token is missing
+        // or has lapsed, so offer the way to fix that.
+        const token = failed.some(f => ["auth", "missing"].includes(f.e?.kind));
+        trouble = {
+          text: `Couldn't open ${failed.map(f => f.path).join(", ")}. ${why.join(" ")}${token ? " If the repo is private, check the token." : ""}`,
+          action: token ? { label: "GitHub token", run: openToken } : null,
+        };
+      }
+    }
+    const closed = storeFiles(owner, got);
+    // A new file can itself be closed again, when the new ones alone are
+    // more than there is room for.
+    const kept = got.map(f => f.path).filter(p => !closed.includes(p));
+    if (kept.length) notes.push(`opened ${kept.join(", ")}`);
+    if (closed.length) notes.push(`closed to make room: ${closed.join(", ")}`);
+    // The line stays up while the tutor reads what was fetched.
+    return { notes, opened: kept, trouble };
+  }
+
+  async function buildViz(viz, bug, owner = session) {
     building.set(viz.id, "building");
     render();
-    const sub = session.map.find(s => s.id === session.focus);
+    const sub = owner.map.find(s => s.id === owner.focus);
     const ask = vizRequest({
-      topic: session.topic,
+      topic: owner.topic,
       subskill: sub?.name,
       brief: viz.brief,
-      exchange: recentExchange(session),
-      material: session.material,
+      exchange: recentExchange(owner),
+      material: owner.material,
     });
-    const owner = session;
     try {
       const raw = await request({
         system: VIZ_SYSTEM,
@@ -521,10 +1017,8 @@ export function mountTutor(root) {
     } catch (e) {
       building.set(viz.id, explain(e));
     }
-    if (owner === session) {
-      save();
-      render();
-    } else saveAll(localStorage, store);
+    save();
+    render();
   }
 
   // A visualization that throws gets one automatic rebuild.
@@ -542,22 +1036,34 @@ export function mountTutor(root) {
   function send(text, { visual = false } = {}) {
     if (busy || !text.trim()) return;
     if (!ready()) return openSettings(() => send(text, { visual }));
-    notice = "";
+    // A message the tutor never answered is replaced by this one, so the
+    // conversation still takes turns. The opening message has to stay.
+    const last = session.turns[session.turns.length - 1];
+    if (last?.role === "learner") {
+      if (session.turns.length < 2) return;
+      dropLastLearner(session);
+    }
+    say();
     addLearner(session, text.trim(), { askedForVisual: visual });
     draft = "";
     stick = true;
+    save();
     reply();
   }
 
-  function start({ topic, goal, material }) {
+  function start({ topic, goal, material, repo }) {
     if (!topic.trim()) return;
-    if (!ready()) return openSettings(() => start({ topic, goal, material }));
-    session = newSession({ topic, goal, material });
+    if (!ready())
+      return openSettings(() => start({ topic, goal, material, repo }));
+    session = newSession({ topic, goal, material, repo });
     store.sessions.unshift(session);
     tab = "map";
     view = "chat";
     vizAt = -1;
+    draft = "";
+    say();
     addLearner(session, `Teach me: ${session.topic}`);
+    save();
     reply();
   }
 
@@ -589,7 +1095,7 @@ export function mountTutor(root) {
     headHost,
     h("div.st-panes", null, chatHost, stageEl)
   );
-  root.append(homeEl, sessionEl, dialog);
+  root.append(homeEl, sessionEl, dialog, repoDialog);
 
   function render() {
     const keep = document.activeElement?.dataset?.keep;
@@ -659,9 +1165,35 @@ export function mountTutor(root) {
       goal,
       h(
         "details.st-material",
-        { open: Boolean(homeDraft.material) },
+        { open: Boolean(homeDraft.material || homeDraft.repo) },
         h("summary", null, "Learn from something specific"),
-        material
+        homeDraft.repo &&
+          h(
+            "p.st-repo-chip",
+            null,
+            h(
+              "span",
+              null,
+              `The tutor will read from ${homeDraft.repo.owner}/${homeDraft.repo.repo}, opening files as it needs them.`
+            ),
+            h(
+              "button.st-link",
+              {
+                type: "button",
+                onclick: () => {
+                  homeDraft.repo = null;
+                  render();
+                },
+              },
+              "Remove"
+            )
+          ),
+        material,
+        h(
+          "button.st-btn",
+          { type: "button", onclick: openRepo },
+          "Load files from a GitHub repo"
+        )
       ),
       h(
         "div.st-row",
@@ -716,6 +1248,8 @@ export function mountTutor(root) {
                     type: "button",
                     onclick: () => {
                       session = s;
+                      say();
+                      draft = "";
                       tab = "map";
                       view = "chat";
                       vizAt = s.vizzes.length - 1;
@@ -799,9 +1333,15 @@ export function mountTutor(root) {
         {
           type: "button",
           onclick: () => {
+            // Whatever was on its way is dropped; the session keeps the
+            // learner's last message and offers to ask again.
             abort?.abort();
+            abort = null;
+            busy = false;
+            working = "";
             session = null;
             failure = null;
+            say();
             save();
             render();
           },
@@ -851,6 +1391,8 @@ export function mountTutor(root) {
           null,
           VERDICT[t.verdict] &&
             h(`span.st-verdict.st-${t.verdict}`, null, VERDICT[t.verdict]),
+          t.opened?.length &&
+            h("div.st-opened", null, `Read ${t.opened.join(", ")}`),
           h("div.st-say", { html: renderMarkdown(t.say, math) }),
           t.changes?.map(c =>
             h(
@@ -897,10 +1439,33 @@ export function mountTutor(root) {
           "div.st-msg.st-tutor.st-wait",
           { role: "status" },
           h("span.st-dots", { "aria-hidden": "true" }, h("i"), h("i"), h("i")),
-          h("span.sr-only", null, "The tutor is thinking")
+          working
+            ? h("span.st-working", null, working)
+            : h("span.sr-only", null, "The tutor is thinking")
         )
       );
-    if (notice) items.push(h("p.st-notice", { role: "status" }, notice));
+    if (notice)
+      items.push(
+        h(
+          "p.st-notice",
+          { role: "status" },
+          notice,
+          noticeAction &&
+            h(
+              "button.st-btn.st-quiet",
+              { type: "button", onclick: noticeAction.run },
+              noticeAction.label
+            )
+        )
+      );
+    if (unsaved)
+      items.push(
+        h(
+          "p.st-notice.st-prov-bad",
+          { role: "status" },
+          "This browser's storage is full, so this session isn't being saved. Delete an old session from Topics to make room."
+        )
+      );
     const last = s.turns[s.turns.length - 1];
     if (!busy && !failure && last?.role === "learner")
       items.push(
