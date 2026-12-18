@@ -42,7 +42,7 @@ export function parseRepo(input) {
 
 // Files that are no use to read: binaries, lockfiles, build output.
 const SKIP_EXT =
-  /\.(png|jpe?g|gif|webp|avif|ico|icns|bmp|tiff?|pdf|zip|gz|tgz|bz2|xz|7z|rar|jar|war|woff2?|ttf|otf|eot|mp[34]|mov|avi|webm|wav|ogg|flac|exe|dll|so|dylib|bin|o|a|class|pyc|wasm|map|lock|snap|sqlite|db|psd|ai|sketch|fig)$/i;
+  /\.(png|jpe?g|gif|webp|avif|ico|icns|bmp|tiff?|pdf|zip|gz|tgz|bz2|xz|7z|rar|jar|war|woff2?|ttf|otf|eot|mp[34]|mov|avi|webm|wav|ogg|flac|exe|dll|so|dylib|bin|o|a|class|pyc|wasm|map|lock|snap|sqlite|db|eventlog|log|psd|ai|sketch|fig)$/i;
 const SKIP_NAME =
   /(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|composer\.lock|Cargo\.lock|poetry\.lock|go\.sum|\.DS_Store)$/;
 const SKIP_DIR =

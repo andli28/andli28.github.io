@@ -439,6 +439,8 @@ test("binaries, lockfiles and build output aren't offered", () => {
     "node_modules/x/index.js",
     "dist/app.js",
     "lib/jquery.min.js",
+    "results/run.eventlog",
+    "results/sweep.log",
   ])
     assert.ok(!isReadable(p), p);
 });
