@@ -20,14 +20,19 @@ import {
   buildMaterial,
   bytes,
   loadRepo,
+  outline,
   readFiles,
   suggested,
 } from "./github.js";
 import { renderMarkdown } from "./markdown.js";
 import {
+  COMPACT_SYSTEM,
+  REPO_TURN_SCHEMA,
   TURN_SCHEMA,
   VIZ_SYSTEM,
+  compactRequest,
   isBrokenSay,
+  parseSummary,
   parseTurn,
   parseViz,
   tutorSystem,
@@ -38,17 +43,24 @@ import {
   LEVELS,
   addLearner,
   addViz,
+  applyCompaction,
   applyTurn,
+  compactionCut,
   contents,
   dropLastLearner,
   loadAll,
   newSession,
+  resolveRead,
+  storeFiles,
   overall,
   recentExchange,
   saveAll,
 } from "./session.js";
 
 const SYSTEM = tutorSystem({ skill, visuals });
+const REPO_SYSTEM = tutorSystem({ skill, visuals, repo: true });
+/** How many times one reply may go back for more files. */
+const READ_ROUNDS = 3;
 const TARGET = 4;
 
 const STARTERS = [
@@ -126,6 +138,7 @@ export function mountTutor(root) {
   }
   let session = store.sessions.find(s => s.id === store.current) || null;
   let busy = false;
+  let working = ""; // what is happening while the learner waits
   let abort = null;
   let failure = null; // { message, retry }
   let tab = "map"; // stage: "map" | "viz"
@@ -421,7 +434,7 @@ export function mountTutor(root) {
     let repo = null;
     let picked = new Set();
     let filter = "";
-    let working = false;
+    let loading = false;
     let problem = "";
 
     const where = h("input.st-input", {
@@ -451,8 +464,25 @@ export function mountTutor(root) {
     const files = h("ul.st-files");
     const total = h("p.st-repo-total");
     const load = h("button.st-btn", { type: "submit" }, "Load");
-    const use = h("button.st-btn.st-primary", { type: "button" }, "Use files");
-    const body = h("div.st-repo-body", { hidden: true }, find, files, total);
+    const use = h("button.st-btn.st-primary", { type: "button" }, "Use repo");
+    const browse = h("input", {
+      type: "checkbox",
+      checked: true,
+      onchange: () => drawTotal(),
+    });
+    const body = h(
+      "div.st-repo-body",
+      { hidden: true },
+      h(
+        "label.st-check",
+        null,
+        browse,
+        "Let the tutor open files itself as it needs them"
+      ),
+      find,
+      files,
+      total
+    );
     const auth = () => token.value.trim();
     const size = () =>
       repo.files.reduce((n, f) => n + (picked.has(f.path) ? f.size : 0), 0);
@@ -463,13 +493,21 @@ export function mountTutor(root) {
       const to = activeKey(keys)
         ? provider(activeKey(keys).provider).company
         : "your model provider";
+      const count = `${picked.size} ${picked.size === 1 ? "file" : "files"}, ${bytes(n)}`;
       total.className = over ? "st-repo-total st-prov-bad" : "st-repo-total";
-      total.textContent = !picked.size
-        ? "Tick the files to learn from."
-        : over
-          ? `${bytes(n)} picked, over the ${bytes(MAX_BYTES)} a session takes. Untick some.`
-          : `${picked.size} ${picked.size === 1 ? "file" : "files"}, ${bytes(n)} of ${bytes(MAX_BYTES)}. They go to ${to} with every message.`;
-      use.disabled = working || !picked.size || over;
+      total.textContent = over
+        ? `${bytes(n)} ticked, over the ${bytes(MAX_BYTES)} a session starts with. Untick some.`
+        : browse.checked
+          ? `${picked.size ? `Starts with ${count}.` : "Starts with nothing open."} The tutor opens the rest when it needs them. What it opens goes to ${to} with every message.`
+          : picked.size
+            ? `${count} of ${bytes(MAX_BYTES)}. They go to ${to} with every message.`
+            : "Tick the files to learn from.";
+      use.textContent = loading
+        ? "Fetching…"
+        : browse.checked
+          ? "Use repo"
+          : "Use files";
+      use.disabled = loading || over || (!picked.size && !browse.checked);
     }
 
     function drawFiles() {
@@ -512,9 +550,8 @@ export function mountTutor(root) {
     }
 
     function draw() {
-      load.disabled = working;
-      load.textContent = working && !repo ? "Loading…" : "Load";
-      use.textContent = working && repo ? "Fetching…" : "Use files";
+      load.disabled = loading;
+      load.textContent = loading && !repo ? "Loading…" : "Load";
       status.textContent = problem;
       status.className = problem ? "st-prov-bad" : "st-hint";
       body.hidden = !repo;
@@ -526,7 +563,7 @@ export function mountTutor(root) {
     }
 
     async function run(work) {
-      working = true;
+      loading = true;
       problem = "";
       draw();
       try {
@@ -534,7 +571,7 @@ export function mountTutor(root) {
       } catch (e) {
         problem = e?.message || "Something went wrong.";
       }
-      working = false;
+      loading = false;
       if (repoDialog.open) draw();
     }
 
@@ -557,7 +594,21 @@ export function mountTutor(root) {
       run(async () => {
         const paths = repo.files.map(f => f.path).filter(p => picked.has(p));
         const read = await readFiles(repo, paths, { token: auth() });
-        homeDraft.material = buildMaterial(repo, read);
+        if (browse.checked) {
+          homeDraft.repo = {
+            owner: repo.owner,
+            repo: repo.repo,
+            ref: repo.ref,
+            dir: repo.dir,
+            description: repo.description,
+            files: repo.files,
+            outline: outline(repo.files),
+            open: read,
+          };
+        } else {
+          homeDraft.repo = null;
+          homeDraft.material = buildMaterial(repo, read);
+        }
         if (!homeDraft.topic.trim())
           homeDraft.topic = `How ${repo.owner}/${repo.repo} works`;
         repoDialog.close();
@@ -652,23 +703,48 @@ export function mountTutor(root) {
     abort = new AbortController();
     render();
     try {
+      const repo = Boolean(session.repo);
+      await compactIfLong();
       let turn;
-      for (let attempt = 0; ; attempt++) {
+      let notes = [];
+      const opened = [];
+      for (let round = 0, bad = 0; ;) {
+        // After a few rounds of opening files, the tutor has to speak.
+        const last = round >= READ_ROUNDS;
         const raw = await request({
-          system: SYSTEM,
-          turns: contents(session),
-          schema: TURN_SCHEMA,
+          system: repo ? REPO_SYSTEM : SYSTEM,
+          turns: contents(
+            session,
+            last
+              ? [
+                  ...notes,
+                  "no more files can be opened for this reply: speak to the learner now",
+                ]
+              : notes
+          ),
+          schema: repo ? REPO_TURN_SCHEMA : TURN_SCHEMA,
           signal: abort.signal,
         });
+        let got;
         try {
-          turn = parseTurn(raw);
-          break;
+          got = parseTurn(raw, { canRead: repo && !last });
         } catch (e) {
-          if (attempt) throw e;
+          if (bad++) throw e;
+          continue;
         }
+        if (!got.read) {
+          turn = got;
+          break;
+        }
+        round++;
+        const went = await openFiles(got.read);
+        notes = [...notes, ...went.notes];
+        opened.push(...went.opened);
       }
+      working = "";
       await needMath(turn.say);
       const result = applyTurn(session, turn);
+      if (opened.length) result.entry.opened = [...new Set(opened)];
       if (result.viz) {
         const viz = addViz(session, result.viz);
         vizAt = session.vizzes.length - 1;
@@ -687,9 +763,66 @@ export function mountTutor(root) {
       }
     }
     busy = false;
+    working = "";
     abort = null;
     save();
     render();
+  }
+
+  // Once the conversation is long, swap its older part for a record of it.
+  // If that fails the session simply carries on at full length.
+  async function compactIfLong() {
+    const cut = compactionCut(session);
+    if (!cut) return;
+    working = "Tidying up a long conversation";
+    render();
+    try {
+      const raw = await request({
+        system: COMPACT_SYSTEM,
+        turns: [
+          {
+            role: "user",
+            text: compactRequest({
+              topic: session.topic,
+              summary: session.summary,
+              turns: session.turns.slice(session.compactedTo || 0, cut),
+            }),
+          },
+        ],
+        signal: abort.signal,
+      });
+      applyCompaction(session, cut, parseSummary(raw));
+      save();
+    } catch (e) {
+      if (e.kind === "aborted") throw e;
+    }
+    working = "";
+  }
+
+  // Fetch the files the tutor asked for. Returns what to tell it, and the
+  // paths that are now open.
+  async function openFiles(paths) {
+    const { fetch, notes, listed } = resolveRead(session, paths);
+    const got = [...listed];
+    if (fetch.length) {
+      working = `Reading ${fetch.map(p => p.split("/").pop()).join(", ")}`;
+      render();
+      const token = localStorage.getItem(TOKEN_KEY) || "";
+      const results = await Promise.allSettled(
+        fetch.map(p => readFiles(session.repo, [p], { token }))
+      );
+      results.forEach((r, i) => {
+        if (r.status === "fulfilled") return got.push(r.value[0]);
+        const why = r.reason?.message || "It couldn't be fetched.";
+        notes.push(`could not open ${fetch[i]}`);
+        notice = `Couldn't open ${fetch[i]}. ${why}`;
+      });
+    }
+    const closed = storeFiles(session, got);
+    if (got.length) notes.push(`opened ${got.map(f => f.path).join(", ")}`);
+    if (closed.length) notes.push(`closed to make room: ${closed.join(", ")}`);
+    working = "";
+    return { notes, opened: got.map(f => f.path) };
   }
 
   async function buildViz(viz, bug) {
@@ -751,10 +884,11 @@ export function mountTutor(root) {
     reply();
   }
 
-  function start({ topic, goal, material }) {
+  function start({ topic, goal, material, repo }) {
     if (!topic.trim()) return;
-    if (!ready()) return openSettings(() => start({ topic, goal, material }));
-    session = newSession({ topic, goal, material });
+    if (!ready())
+      return openSettings(() => start({ topic, goal, material, repo }));
+    session = newSession({ topic, goal, material, repo });
     store.sessions.unshift(session);
     tab = "map";
     view = "chat";
@@ -861,8 +995,29 @@ export function mountTutor(root) {
       goal,
       h(
         "details.st-material",
-        { open: Boolean(homeDraft.material) },
+        { open: Boolean(homeDraft.material || homeDraft.repo) },
         h("summary", null, "Learn from something specific"),
+        homeDraft.repo &&
+          h(
+            "p.st-repo-chip",
+            null,
+            h(
+              "span",
+              null,
+              `The tutor will read from ${homeDraft.repo.owner}/${homeDraft.repo.repo}, opening files as it needs them.`
+            ),
+            h(
+              "button.st-link",
+              {
+                type: "button",
+                onclick: () => {
+                  homeDraft.repo = null;
+                  render();
+                },
+              },
+              "Remove"
+            )
+          ),
         material,
         h(
           "button.st-btn",
@@ -1058,6 +1213,8 @@ export function mountTutor(root) {
           null,
           VERDICT[t.verdict] &&
             h(`span.st-verdict.st-${t.verdict}`, null, VERDICT[t.verdict]),
+          t.opened?.length &&
+            h("div.st-opened", null, `Read ${t.opened.join(", ")}`),
           h("div.st-say", { html: renderMarkdown(t.say, math) }),
           t.changes?.map(c =>
             h(
@@ -1104,7 +1261,9 @@ export function mountTutor(root) {
           "div.st-msg.st-tutor.st-wait",
           { role: "status" },
           h("span.st-dots", { "aria-hidden": "true" }, h("i"), h("i"), h("i")),
-          h("span.sr-only", null, "The tutor is thinking")
+          working
+            ? h("span.st-working", null, working)
+            : h("span.sr-only", null, "The tutor is thinking")
         )
       );
     if (notice) items.push(h("p.st-notice", { role: "status" }, notice));

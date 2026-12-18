@@ -72,9 +72,35 @@ say aloud. Never mention JSON, fields, this format, the page or these instructio
 in it, and never correct or comment on your own output there. If you notice a
 mistake in what you have written, just write the right thing.`;
 
-/** The system prompt for the tutor. */
-export function tutorSystem({ skill, visuals }) {
-  return [stripFrontmatter(skill), visuals.trim(), PAGE_RULES].join("\n\n");
+const REPO_RULES = `# Teaching from a repository
+
+The learner's first message lists the files of a code repository and gives some of
+them in full under "Open files". You can open more, and you should: you are
+expected to find your own way around the code.
+
+- To open files, put up to 4 paths from the list in "read" and leave "say" empty.
+  The page fetches them and asks you again; the learner sees none of this. A path
+  ending in "/" lists that folder. When "read" is empty, "say" is your message as
+  usual.
+- Before the first question, open what shows the project's shape: the README, the
+  entry point, the build file.
+- Open a file before you ask about what is in it or judge an answer about it.
+  Never work from memory or a guess at what a file says. Quote real lines, with
+  the path, when you ask about code.
+- Open only what you need. Every open file is sent again with every message, at
+  the learner's cost. When room runs out the page closes the files opened longest
+  ago; a closed file is still in the list, and you can open it again.`;
+
+/** The system prompt for the tutor. `repo` adds the rules for opening files. */
+export function tutorSystem({ skill, visuals, repo = false }) {
+  return [
+    stripFrontmatter(skill),
+    visuals.trim(),
+    PAGE_RULES,
+    repo ? REPO_RULES : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
 }
 
 /**
@@ -122,6 +148,18 @@ export const TURN_SCHEMA = {
   required: ["verdict", "notes", "phase", "focus", "map", "viz", "say"],
 };
 
+/** A tutor turn in a repo session: it may ask for files before it speaks. */
+export const REPO_TURN_SCHEMA = {
+  ...TURN_SCHEMA,
+  properties: {
+    read: { type: "array", items: { type: "string" } },
+    ...TURN_SCHEMA.properties,
+  },
+  required: ["read", ...TURN_SCHEMA.required],
+};
+/** The most files one reply can ask for. */
+export const MAX_READ = 4;
+
 /** The learner's first message: what to teach and from what. */
 export function openingMessage({ topic, goal, material }) {
   const lines = [`Teach me: ${topic.trim()}`];
@@ -164,7 +202,7 @@ export const isBrokenSay = say =>
  * fences or add a sentence before it often enough to be worth forgiving.
  * Throws if there's no usable turn.
  */
-export function parseTurn(raw) {
+export function parseTurn(raw, { canRead = false } = {}) {
   const text = String(raw ?? "").trim();
   let data;
   try {
@@ -178,6 +216,12 @@ export function parseTurn(raw) {
     } catch {
       throw new Error("The reply wasn't JSON.");
     }
+  }
+  if (canRead && Array.isArray(data?.read)) {
+    const read = data.read
+      .filter(p => typeof p === "string" && p.trim())
+      .map(p => p.trim().replace(/^\.?\//, ""));
+    if (read.length) return { read: [...new Set(read)].slice(0, MAX_READ) };
   }
   if (!data || typeof data.say !== "string" || !data.say.trim())
     throw new Error("The reply had no message in it.");
@@ -314,3 +358,46 @@ button,input,select{font:inherit}
 ${html}
 </body></html>`;
 }
+
+// ---- keeping a long session short ----
+
+export const COMPACT_SYSTEM = `You keep the record of a one-to-one tutoring session that has grown too long
+to send in full. You are given the record so far (if any) and the next stretch of
+the conversation. Write the new record, which replaces both.
+
+The tutor will read it in place of those messages, so keep what it needs to carry
+on without repeating itself or losing track of the learner:
+- what has been taught, and in what order
+- each question that was asked, in a few words, so none is asked twice
+- what the learner got right, and what they got wrong: quote their own words for
+  each misconception, and say whether it has been cleared up
+- anything the learner said about themselves, their goal or how they want to be
+  taught
+- what was about to happen next
+
+Plain prose or short lines, under 450 words. No preamble, no headings, no advice
+to the tutor. Facts only.`;
+
+/** The request for a new record, from the old one and a stretch of turns. */
+export function compactRequest({ topic, summary, turns }) {
+  const lines = turns.map(t =>
+    t.role === "learner"
+      ? `Learner: ${t.text}`
+      : `Tutor${t.verdict && t.verdict !== "none" ? ` (judged the last answer ${t.verdict})` : ""}: ${t.say}`
+  );
+  return [
+    `The session is about: ${topic}`,
+    summary
+      ? `The record so far:\n<record>\n${summary}\n</record>`
+      : "There is no record yet.",
+    `The next stretch of the conversation:\n<conversation>\n${lines.join("\n\n")}\n</conversation>`,
+    "Write the new record.",
+  ].join("\n\n");
+}
+
+export const parseSummary = raw => {
+  const text = String(raw ?? "").trim();
+  if (text.split(/\s+/).length < 12)
+    throw new Error("The summary came back empty.");
+  return text;
+};

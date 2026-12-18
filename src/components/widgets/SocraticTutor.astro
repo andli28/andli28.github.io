@@ -291,6 +291,31 @@
   .st-material textarea {
     margin-top: 8px;
   }
+  .st-repo-chip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--st-line);
+    border-radius: 10px;
+    background: var(--st-card);
+    font-size: 14px;
+  }
+  .st-opened,
+  .st-working {
+    color: var(--st-mute);
+    font-family: ui-sans-serif, system-ui, sans-serif;
+    font-size: 13px;
+  }
+  .st-opened {
+    margin-bottom: 6px;
+    overflow-wrap: anywhere;
+  }
+  .st-working {
+    margin-left: 10px;
+  }
   .st-material .st-btn {
     margin-top: 8px;
   }
@@ -821,7 +846,7 @@
   .st-files {
     list-style: none;
     padding: 4px;
-    max-height: min(320px, 38dvh);
+    max-height: min(260px, 30dvh);
     overflow-y: auto;
     border: 1px solid var(--st-line);
     border-radius: 10px;

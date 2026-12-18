@@ -166,17 +166,57 @@ export async function readFiles(
 }
 
 /**
- * The material handed to the tutor: where the files come from, an outline
- * of the whole repo so it knows what it hasn't read, then each file.
+ * The repo's files as lines for the tutor, each with its size. A repo with
+ * more files than fit has its fullest folders folded to one line each,
+ * biggest first, so that the source isn't crowded out by a results folder.
+ */
+export function outline(files, max = MAX_OUTLINE) {
+  const dirOf = p => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
+  const byDir = new Map();
+  for (const f of files) {
+    const d = dirOf(f.path);
+    if (!byDir.has(d)) byDir.set(d, []);
+    byDir.get(d).push(f);
+  }
+  const folded = new Set();
+  let count = files.length;
+  const fullest = [...byDir.entries()]
+    .filter(([d, list]) => d && list.length > 3)
+    .sort((a, b) => b[1].length - a[1].length);
+  for (const [d, list] of fullest) {
+    if (count <= max) break;
+    folded.add(d);
+    count -= list.length - 1;
+  }
+  const lines = [];
+  const done = new Set();
+  for (const f of files) {
+    const d = dirOf(f.path);
+    if (!folded.has(d)) lines.push(`${f.path} (${bytes(f.size)})`);
+    else if (!done.has(d)) {
+      done.add(d);
+      const list = byDir.get(d);
+      const size = list.reduce((n, x) => n + x.size, 0);
+      lines.push(`${d}/ (${list.length} files, ${bytes(size)}, folded)`);
+    }
+  }
+  const more = lines.length - max;
+  return more > 0
+    ? [...lines.slice(0, max), `(and ${more} more lines)`].join("\n")
+    : lines.join("\n");
+}
+
+/**
+ * The material handed to the tutor when the files are fixed up front: where
+ * they come from, an outline of the whole repo so it knows what it hasn't
+ * read, then each file.
  */
 export function buildMaterial(repo, picked) {
-  const shown = repo.files.slice(0, MAX_OUTLINE).map(f => f.path);
-  const more = repo.files.length - shown.length;
   return [
     `GitHub repository ${repo.owner}/${repo.repo}, branch ${repo.ref}${repo.dir ? `, folder ${repo.dir}` : ""}.`,
     repo.description,
     `Only the files given in full below have been read. The rest are listed by path alone: don't guess at what they contain.`,
-    `Files in the repo:\n${shown.join("\n")}${more > 0 ? `\n(and ${more} more)` : ""}`,
+    `Files in the repo:\n${outline(repo.files)}`,
     ...picked.map(f => `===== ${f.path} =====\n${f.text.trimEnd()}`),
   ]
     .filter(Boolean)
