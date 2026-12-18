@@ -1,7 +1,7 @@
 // Google's Gemini API, called straight from the browser with the reader's
 // own key.
 
-import { ApiError, kindOf } from "./errors.js";
+import { ApiError, cutoff, kindOf, schemaRejected } from "./errors.js";
 
 const BASE = "https://generativelanguage.googleapis.com/v1beta";
 
@@ -27,8 +27,10 @@ async function call(path, { key, body, signal }) {
   let data = null;
   try {
     data = await res.json();
-  } catch {
-    /* an empty or non-JSON body; handled below */
+  } catch (e) {
+    if (e?.name === "AbortError" || signal?.aborted)
+      throw new ApiError("Stopped.", { kind: "aborted" });
+    /* otherwise an empty or non-JSON body; handled below */
   }
   if (!res.ok) {
     const message = data?.error?.message || `Gemini answered ${res.status}.`;
@@ -101,6 +103,12 @@ export function toGeminiSchema(schema) {
   return out;
 }
 
+const NOTHING = {
+  RECITATION:
+    "Gemini stopped because its reply repeated existing text too closely, which can happen when it quotes code. Try again, or use another model.",
+  SAFETY: "Gemini's safety filter stopped this reply.",
+};
+
 /**
  * One reply. `schema` (JSON Schema) asks for JSON in that shape; if this
  * model or API version won't take the schema, ask again for plain JSON,
@@ -130,8 +138,7 @@ async function generate({ key, model, system, turns, schema, signal }) {
         },
       });
     } catch (e) {
-      if (!(e instanceof ApiError) || e.status !== 400 || e.kind === "key")
-        throw e;
+      if (!schemaRejected(e)) throw e;
       data = await call(path, { key, signal, body });
     }
   } else data = await call(path, { key, signal, body });
@@ -141,10 +148,14 @@ async function generate({ key, model, system, turns, schema, signal }) {
     .filter(p => !p.thought && typeof p.text === "string")
     .map(p => p.text)
     .join("");
+  if (candidate?.finishReason === "MAX_TOKENS") throw cutoff();
   if (!text) {
     const why = data?.promptFeedback?.blockReason || candidate?.finishReason;
     throw new ApiError(
-      why ? `Gemini returned nothing (${why}).` : "Gemini returned nothing.",
+      NOTHING[why] ||
+        (why
+          ? `Gemini returned nothing (${why}).`
+          : "Gemini returned nothing."),
       { kind: "blocked" }
     );
   }

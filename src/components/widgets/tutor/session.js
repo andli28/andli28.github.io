@@ -28,6 +28,10 @@ export const FILE_MAX = 60_000;
 export const TURN_BUDGET = 60_000;
 /** Turns always kept word for word. */
 const KEEP_TURNS = 8;
+/** Fewer turns than this aren't worth a request to summarise. */
+const MIN_CUT = 4;
+/** A file bigger than this, in bytes, isn't fetched at all. */
+export const FETCH_MAX = 1_000_000;
 
 /**
  * `repo`, when given, is a repo the tutor may open files from:
@@ -112,7 +116,7 @@ function repoBlock(session) {
     `Teach it from the GitHub repository ${r.owner}/${r.repo} (branch ${r.ref}${r.dir ? `, folder ${r.dir}` : ""}).${r.description ? ` ${r.description}` : ""}`,
     `Files in the repo:\n${r.outline}`,
     open.length
-      ? `Open files:\n\n${open.map(([path, f]) => `===== ${path} =====\n${f.text}`).join("\n\n")}`
+      ? `Open now: ${open.map(([path]) => path).join(", ")}\n\nOpen files:\n\n${open.map(([path, f]) => `===== ${path} =====\n${f.text}`).join("\n\n")}`
       : "No files are open yet.",
   ].join("\n\n");
 }
@@ -125,15 +129,24 @@ function repoBlock(session) {
  */
 export function resolveRead(session, paths) {
   const all = session.repo?.files || [];
+  const open = session.files || {};
   const fetch = [];
   const notes = [];
   const listed = [];
+  const seen = new Set();
   for (const raw of paths) {
     const path = raw.replace(/\/+$/, "");
+    if (seen.has(path)) continue;
+    seen.add(path);
+    const file = all.find(f => f.path === path);
     const under = all.filter(f => f.path.startsWith(`${path}/`));
-    if (session.files?.[path] || session.files?.[`${path}/`])
+    if (Object.hasOwn(open, path) || Object.hasOwn(open, `${path}/`))
       notes.push(`${path} is already open`);
-    else if (all.some(f => f.path === path)) fetch.push(path);
+    else if (file && file.size > FETCH_MAX)
+      notes.push(
+        `${path} is too big to open (${Math.round(file.size / 1000)} KB)`
+      );
+    else if (file) fetch.push(path);
     else if (under.length) {
       const shown = under.slice(0, 200);
       listed.push({
@@ -173,11 +186,19 @@ export function storeFiles(session, files) {
   const size = () =>
     Object.values(session.files).reduce((n, f) => n + f.text.length, 0);
   const closed = [];
-  const oldest = Object.entries(session.files)
-    .filter(([path]) => !fresh.has(path))
-    .sort((a, b) => a[1].at - b[1].at);
-  while (size() > FILE_BUDGET && oldest.length) {
-    const [path] = oldest.shift();
+  // Older files go first; if the new ones alone are too much, the last of
+  // those go too, so a session never stays over its budget.
+  const entries = Object.entries(session.files);
+  const order = [
+    ...entries
+      .filter(([path]) => !fresh.has(path))
+      .sort((a, b) => a[1].at - b[1].at),
+    ...entries
+      .filter(([path]) => fresh.has(path))
+      .sort((a, b) => b[1].at - a[1].at),
+  ];
+  while (size() > FILE_BUDGET && order.length) {
+    const [path] = order.shift();
     delete session.files[path];
     closed.push(path);
   }
@@ -197,10 +218,12 @@ export function compactionCut(session, budget = TURN_BUDGET) {
   const from = session.compactedTo || 0;
   const live = session.turns.slice(from);
   if (live.reduce((n, t) => n + sentSize(t), 0) <= budget) return 0;
-  let cut = session.turns.length - KEEP_TURNS;
+  let cut = Math.max(0, session.turns.length - KEEP_TURNS);
   while (cut < session.turns.length && session.turns[cut].role !== "tutor")
     cut++;
-  return cut > from && cut < session.turns.length ? cut : 0;
+  // When the kept turns alone are over budget there is little left to cut;
+  // don't spend a request on summarising a turn or two each time.
+  return cut - from >= MIN_CUT && cut < session.turns.length ? cut : 0;
 }
 
 export function applyCompaction(session, cut, summary) {
@@ -294,7 +317,11 @@ export function applyTurn(session, turn) {
     focus: turn.focus,
     changes,
     // What goes back to the model as its own earlier reply.
-    raw: JSON.stringify({ ...turn, viz: viz ? stripForced(viz) : null }),
+    raw: JSON.stringify({
+      ...(session.repo ? { read: [] } : {}),
+      ...turn,
+      viz: viz ? stripForced(viz) : null,
+    }),
   };
   session.turns.push(entry);
   session.updated = Date.now();
@@ -332,6 +359,12 @@ export function overall(map) {
 
 // ---- keeping sessions in the browser ----
 
+const isFull = e =>
+  e?.name === "QuotaExceededError" ||
+  e?.name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+  e?.code === 22 ||
+  e?.code === 1014;
+
 export function loadAll(storage) {
   try {
     const data = JSON.parse(storage.getItem(KEY) || "null");
@@ -350,26 +383,53 @@ export function loadAll(storage) {
  * files.
  */
 export function saveAll(storage, state) {
+  // The session on screen gives things up last.
+  const age = s => (s.id === state.current ? Infinity : s.updated || 0);
   for (;;) {
     try {
       storage.setItem(KEY, JSON.stringify(state));
       return true;
-    } catch {
+    } catch (e) {
+      // Only a full store is worth shedding for; if storage is switched
+      // off, throwing things away would lose them and save nothing.
+      if (!isFull(e)) return false;
       const heavy = state.sessions
-        .flatMap(s => s.vizzes)
-        .filter(v => v.html)
-        .sort((a, b) => a.at - b.at)[0];
+        .flatMap(s => (s.vizzes || []).map(v => ({ v, age: age(s) })))
+        .filter(x => x.v.html)
+        .sort((a, b) => a.age - b.age || a.v.at - b.v.at)[0];
       if (heavy) {
-        heavy.html = "";
+        heavy.v.html = "";
         continue;
       }
       // Next, the open files of the session touched longest ago: the tutor
       // can open them again.
+      // The session on screen keeps its files: the tutor is reading them.
       const full = state.sessions
-        .filter(s => s.files && Object.keys(s.files).length)
-        .sort((a, b) => a.updated - b.updated)[0];
-      if (!full) return false;
-      full.files = {};
+        .filter(
+          s => s.id !== state.current && s.files && Object.keys(s.files).length
+        )
+        .sort((a, b) => age(a) - age(b))[0];
+      if (full) {
+        full.files = {};
+        continue;
+      }
+      // Last, write the session on screen without its files. It keeps
+      // them in memory, so the tutor goes on reading; after a reload it
+      // opens them again.
+      try {
+        storage.setItem(
+          KEY,
+          JSON.stringify({
+            ...state,
+            sessions: state.sessions.map(s =>
+              s.id === state.current ? { ...s, files: {} } : s
+            ),
+          })
+        );
+        return true;
+      } catch {
+        return false;
+      }
     }
   }
 }

@@ -14,7 +14,7 @@ const stripFrontmatter = md => md.replace(/^---\n[\s\S]*?\n---\n/, "").trim();
 const PAGE_RULES = `# You are running inside a web page
 
 The learner is using a page with a chat on one side and a stage on the other. The
-stage shows the skill map and any visualization. This changes four things.
+stage shows the skill map and any visualization. This changes seven things.
 
 1. Intent is already confirmed. The learner came here to be taught. Skip the guard
    and start the session.
@@ -29,6 +29,22 @@ stage shows the skill map and any visualization. This changes four things.
    this answer. If it is 1 or more and this answer is also a miss ("partial" or
    "incorrect"), you MUST fill in "viz" and follow "Addition: show, don't explain".
    It may also say "learner_asked_for_visual"; then fill in "viz" regardless.
+   The learner's very first message has no such line. Misses during the diagnostic
+   are not counted: if a diagnostic answer is a miss, record it in the map and go on
+   to the next diagnostic question; narrow down only once teaching has started.
+   A message may also END with a [page: ...] line about this one request: files
+   that were opened, or what was wrong with your last reply. That is the page too.
+   If you leave "viz" empty when it was required, the page adds a visualization
+   itself, so on such a turn always write "say" as if one is on the stage.
+5. If the learner says "just tell me", explain the idea you were asking about in a
+   few sentences, even if a visualization is showing, set "verdict" to "none", and
+   end with one new question on the same idea. A told answer earns no level.
+6. If the learner asks a question of their own, answer it in a few sentences, then
+   repeat the question they still owe you, or ask the next one. If one message
+   holds both an answer and a question, judge the answer and do both.
+7. On the turn that ends the diagnostic, say in a sentence or two where you
+   propose to start, set "phase" to "teaching" and ask the first teaching question.
+   The learner can object in their answer.
 
 # Reply format
 
@@ -37,7 +53,8 @@ Reply with one JSON object in this shape.
 {
   "say": string,      // Your message to the learner, in Markdown. Maths goes in
                       // $...$ or $$...$$. Code goes in fenced blocks. It ends
-                      // with exactly one question (except when phase is "done").
+                      // with exactly one question: one thing to answer, not two
+                      // joined by "and" (except when phase is "done").
   "phase": string,    // "diagnostic" | "teaching" | "review" | "final" | "done".
                       // The phase of the question you are asking now.
   "verdict": string,  // Your judgement of the learner's LAST answer:
@@ -65,7 +82,9 @@ Reply with one JSON object in this shape.
 }
 
 Be strict with "verdict". A vague or partly right answer is "partial", and
-"partial" counts as a miss.
+"partial" counts as a miss. Judge whether the learner now holds the idea your
+question was testing: a right answer that comes with a new wrong claim about the
+same idea is "partial".
 
 "say" is shown to the learner word for word, so it holds only what a tutor would
 say aloud. Never mention JSON, fields, this format, the page or these instructions
@@ -78,13 +97,21 @@ The learner's first message lists the files of a code repository and gives some 
 them in full under "Open files". You can open more, and you should: you are
 expected to find your own way around the code.
 
-- To open files, put up to 4 paths from the list in "read" and leave "say" empty.
-  The page fetches them and asks you again; the learner sees none of this. A path
-  ending in "/" lists that folder. When "read" is empty, "say" is your message as
-  usual.
+- Your JSON object has one more field, written first:
+    "read": [string]  // Paths to open before you speak. Usually [].
+  To open files, put up to 4 paths from the list in "read" and leave "say" empty;
+  the other fields are ignored then, so repeat your last values, or on the first
+  turn use "none", "diagnostic" and an empty map. The page fetches
+  the files and asks you again; the learner sees none of this. You can do this at
+  most 3 times before you must speak. A path ending in "/" lists that folder, which
+  is how to see inside one the list shows as folded. When "read" is empty, "say" is
+  your message as usual.
+- The first message says which files are open under "Open now". A file longer than
+  60,000 characters is cut off there and marked; one over 1 MB can't be opened.
 - Before the first question, open what shows the project's shape: the README, the
   entry point, the build file.
-- Open a file before you ask about what is in it or judge an answer about it.
+- Open a file before you ask about what is in it or judge an answer about it,
+  including when the learner asks you about a file that is not open.
   Never work from memory or a guess at what a file says. Quote real lines, with
   the path, when you ask about code.
 - Open only what you need. Every open file is sent again with every message, at
@@ -181,21 +208,57 @@ export function learnerMessage(text, { misses = 0, askedForVisual = false }) {
 
 // A model reminding itself of the rules inside the message, as in "Wait, no
 // extra text outside JSON!". Such a turn is thrown away and asked for again.
+// It has to be narrow: a learner studying an API is asked about "a JSON
+// object" in earnest, so only talk about the reply itself counts.
 const META =
-  /\b(outside|inside|valid|proper|only|pure|as) (the )?JSON\b|\bJSON (object|format|only|schema|field)|\bno (extra|additional) text\b|\bcode fence|\[page:|misses_in_a_row/i;
+  /\b(text|anything|nothing|words?|output|prose) outside (of )?(the )?JSON\b|\b(I|I'll|I will|let me|I must|I should|I need to|I have to)\s+(just |only |now |directly |simply )*(output|reply|respond|return|write|send)\s+(only |just |pure |in |with |as |the |valid |raw )*JSON\b|\bmy (reply|response|output) (must|should|has to|needs to)\b|\bno (extra|additional) text outside\b|\[page:|misses_in_a_row/i;
 
 export const isFormatTalk = say => META.test(String(say ?? ""));
 
 /**
  * A message that can't be a real tutor turn: format talk, or a stub such as
  * "test". Every real turn asks or explains something, so it runs to more
- * than a couple of words.
+ * than a few characters. Counted in characters, not words, because Chinese
+ * and Japanese don't put spaces between words.
  */
 export const isBrokenSay = say =>
-  isFormatTalk(say) ||
-  String(say ?? "")
-    .trim()
-    .split(/\s+/).length < 3;
+  isFormatTalk(say) || String(say ?? "").trim().length < 8;
+
+/**
+ * The first whole JSON object in a piece of text that has other things
+ * around it, such as a sentence before or a second object after.
+ */
+function firstObject(text) {
+  // A reply that is one long run of nonsense could have thousands of
+  // braces; only the first few are worth trying.
+  let tries = 0;
+  for (
+    let from = text.indexOf("{");
+    from >= 0 && tries++ < 40;
+    from = text.indexOf("{", from + 1)
+  ) {
+    let depth = 0;
+    let quoted = false;
+    for (let i = from; i < text.length; i++) {
+      const c = text[i];
+      if (quoted) {
+        if (c === "\\") i++;
+        else if (c === '"') quoted = false;
+      } else if (c === '"') quoted = true;
+      else if (c === "{") depth++;
+      else if (c === "}" && --depth === 0) {
+        try {
+          const data = JSON.parse(text.slice(from, i + 1));
+          if (data && typeof data === "object") return data;
+        } catch {
+          /* not this one; try the next opening brace */
+        }
+        break;
+      }
+    }
+  }
+  return null;
+}
 
 /**
  * Read a tutor turn out of whatever the model sent. Models wrap JSON in
@@ -208,19 +271,16 @@ export function parseTurn(raw, { canRead = false } = {}) {
   try {
     data = JSON.parse(text);
   } catch {
-    const from = text.indexOf("{");
-    const to = text.lastIndexOf("}");
-    if (from < 0 || to <= from) throw new Error("The reply wasn't JSON.");
-    try {
-      data = JSON.parse(text.slice(from, to + 1));
-    } catch {
-      throw new Error("The reply wasn't JSON.");
-    }
+    data = firstObject(text);
+    if (!data) throw new Error("The reply wasn't JSON.");
   }
-  if (canRead && Array.isArray(data?.read)) {
-    const read = data.read
-      .filter(p => typeof p === "string" && p.trim())
-      .map(p => p.trim().replace(/^\.?\//, ""));
+  // A lone path in place of a list is clear enough to honour.
+  const asked = typeof data?.read === "string" ? [data.read] : data?.read;
+  if (canRead && Array.isArray(asked)) {
+    const read = asked
+      .filter(p => typeof p === "string")
+      .map(p => p.trim().replace(/^(\.?\/)+/, ""))
+      .filter(p => p && p !== ".");
     if (read.length) return { read: [...new Set(read)].slice(0, MAX_READ) };
   }
   if (!data || typeof data.say !== "string" || !data.say.trim())
@@ -373,31 +433,50 @@ on without repeating itself or losing track of the learner:
   each misconception, and say whether it has been cleared up
 - anything the learner said about themselves, their goal or how they want to be
   taught
-- what was about to happen next
+- any visualization that was shown: its title, and what the learner made of it
+- what was about to happen next. If the stretch ends on a message from the learner,
+  just report what they said: the tutor's reply to it follows the record
 
-Plain prose or short lines, under 450 words. No preamble, no headings, no advice
+Plain prose or short lines, one line per question asked, under 600 words. No preamble, no headings, no advice
 to the tutor. Facts only.`;
 
 /** The request for a new record, from the old one and a stretch of turns. */
-export function compactRequest({ topic, summary, turns }) {
-  const lines = turns.map(t =>
-    t.role === "learner"
-      ? `Learner: ${t.text}`
-      : `Tutor${t.verdict && t.verdict !== "none" ? ` (judged the last answer ${t.verdict})` : ""}: ${t.say}`
-  );
+export function compactRequest({
+  topic,
+  goal = "",
+  summary,
+  turns,
+  vizzes = [],
+}) {
+  const lines = turns.map(t => {
+    if (t.role === "learner") return `Learner: ${t.text}`;
+    const viz = t.vizId && vizzes.find(v => v.id === t.vizId);
+    const marks = [
+      t.verdict && t.verdict !== "none"
+        ? `judged the last answer ${t.verdict}`
+        : "",
+      viz ? `showed a visualization called "${viz.title}"` : "",
+    ].filter(Boolean);
+    return `Tutor${marks.length ? ` (${marks.join("; ")})` : ""}: ${t.say}`;
+  });
   return [
     `The session is about: ${topic}`,
+    goal ? `What the learner said about themselves at the start: ${goal}` : "",
     summary
       ? `The record so far:\n<record>\n${summary}\n</record>`
       : "There is no record yet.",
     `The next stretch of the conversation:\n<conversation>\n${lines.join("\n\n")}\n</conversation>`,
     "Write the new record.",
-  ].join("\n\n");
+  ]
+    .filter(Boolean)
+    .join("\n\n");
 }
 
 export const parseSummary = raw => {
-  const text = String(raw ?? "").trim();
-  if (text.split(/\s+/).length < 12)
-    throw new Error("The summary came back empty.");
+  // The record is wrapped in <record> tags when it is sent on.
+  const text = String(raw ?? "")
+    .replace(/<\/?record>/gi, "")
+    .trim();
+  if (text.length < 60) throw new Error("The summary came back empty.");
   return text;
 };

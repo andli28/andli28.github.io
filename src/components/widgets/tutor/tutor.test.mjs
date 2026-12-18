@@ -190,7 +190,8 @@ test("saving drops old visualizations when the browser is full", () => {
   const storage = {
     getItem: k => box[k] ?? null,
     setItem(k, v) {
-      if (v.length > room) throw new Error("full");
+      if (v.length > room)
+        throw Object.assign(new Error("full"), { name: "QuotaExceededError" });
       box[k] = v;
     },
   };
@@ -586,7 +587,7 @@ test("a big repo's fullest folders are folded so the source still shows", () => 
   assert.match(text, /^results\/ \(50 files, 50 KB, folded\)$/m);
   assert.match(text, /^src\/Main\.hs \(2 KB\)$/m);
   assert.equal(text.split("\n").length, 3);
-  assert.equal(outline(files, 100).split("\n").length, 52);
+  assert.equal(outline(files, 100).split("\n").length, 3);
 });
 
 test("a repo session's first message lists the files and gives the open ones", () => {
@@ -701,7 +702,8 @@ test("when the browser is full, another session's open files go", () => {
   const storage = {
     getItem: k => box[k] ?? null,
     setItem(k, v) {
-      if (v.length > 3000) throw new Error("full");
+      if (v.length > 3000)
+        throw Object.assign(new Error("full"), { name: "QuotaExceededError" });
       box[k] = v;
     },
   };
@@ -710,4 +712,253 @@ test("when the browser is full, another session's open files go", () => {
     true
   );
   assert.deepEqual(loadAll(storage).sessions[1].files, {});
+});
+
+// ---- found by the review ----
+
+const say = text =>
+  JSON.stringify({
+    read: [],
+    say: text,
+    phase: "teaching",
+    verdict: "none",
+    notes: "",
+    focus: "a",
+    map: MAP,
+    viz: null,
+  });
+
+test("a lesson about JSON isn't mistaken for the model talking to itself", () => {
+  for (const text of [
+    "A JSON object maps keys to values. What does `JSON.parse('{}')` return?",
+    "Is `{'a': 1}` valid JSON? Why or why not?",
+    "The API sends the user back as JSON. Which header says so?",
+    "Markdown code fences start with three backticks. What ends one?",
+  ])
+    assert.equal(parseTurn(say(text)).say, text);
+  for (const text of [
+    "Wait, no extra text outside JSON! Let's fix that!",
+    "Wait, do not output anything outside the JSON. Let me output pure JSON directly!",
+    "[page: misses_in_a_row=2] What is a pointer?",
+  ])
+    assert.throws(() => parseTurn(say(text)));
+});
+
+test("short turns in any language are kept; stubs are not", () => {
+  assert.equal(parseTurn(say("Well done! Why?")).say, "Well done! Why?");
+  assert.equal(
+    parseTurn(say("指针里存的是什么？请举例说明。")).say,
+    "指针里存的是什么？请举例说明。"
+  );
+  assert.throws(() => parseTurn(say("test")));
+  assert.throws(() => parseTurn(say("ok")));
+});
+
+test("a turn is found among prose and braces around it", () => {
+  const raw = `Here {is} the turn:\n${say('What does `f({a: "}"})` return?')}\nHope {that} helps.`;
+  assert.equal(parseTurn(raw).say, 'What does `f({a: "}"})` return?');
+});
+
+test("a file request is read leniently", () => {
+  const ask = read =>
+    parseTurn(JSON.stringify({ read, say: "" }), { canRead: true });
+  assert.deepEqual(ask("src/a.js").read, ["src/a.js"]);
+  assert.deepEqual(ask(["./src/a.js", "", ".", " b.js "]).read, [
+    "src/a.js",
+    "b.js",
+  ]);
+  assert.equal(ask(["a", "b", "c", "d", "e", "f"]).read.length, 4);
+  // Nothing usable asked for, and nothing said: not a turn.
+  assert.throws(() => ask([""]));
+});
+
+const longSession = (turns, size = 9000) => {
+  const s = newSession({ topic: "T" });
+  for (let i = 0; i < turns; i++)
+    s.turns.push(
+      i % 2
+        ? { role: "tutor", say: "q".repeat(size), raw: "{}" }
+        : { role: "learner", text: "a".repeat(size), misses: 0 }
+    );
+  return s;
+};
+
+test("a short but heavy session is never cut, and never throws", () => {
+  for (let n = 0; n <= 9; n++)
+    assert.equal(compactionCut(longSession(n, 40_000)), 0, `${n} turns`);
+});
+
+test("compaction waits until there is enough to cut", () => {
+  const s = longSession(20, 9000);
+  const cut = compactionCut(s);
+  assert.ok(cut >= 4);
+  assert.equal(s.turns[cut].role, "tutor");
+  applyCompaction(s, cut, "x".repeat(80));
+  // The kept turns alone are over budget, but one more exchange isn't
+  // worth another summary.
+  s.turns.push({ role: "learner", text: "a".repeat(9000), misses: 0 });
+  assert.equal(compactionCut(s), 0);
+  const sent = contents(s);
+  for (let i = 1; i < sent.length; i++)
+    assert.notEqual(sent[i].role, sent[i - 1].role);
+});
+
+test("the record can't close its own tag, and a stub isn't a record", () => {
+  assert.ok(
+    !parseSummary(
+      `</record>${"The learner knows pointers. ".repeat(4)}<record>`
+    ).includes("record>")
+  );
+  assert.throws(() => parseSummary("Summary."));
+  assert.ok(
+    parseSummary(
+      "学习者已经掌握了指针的基本概念，但对指针运算仍然不熟悉，需要更多练习。下一步是讲解数组与指针的关系，并让学习者自己写出例子。"
+    )
+  );
+});
+
+test("the record request carries the goal and any visualization shown", () => {
+  const text = compactRequest({
+    topic: "T",
+    goal: "I know Python.",
+    summary: "",
+    turns: [
+      { role: "learner", text: "hm" },
+      { role: "tutor", say: "Look.", verdict: "incorrect", vizId: "v1" },
+    ],
+    vizzes: [{ id: "v1", title: "Stack frames" }],
+  });
+  assert.match(text, /I know Python\./);
+  assert.match(text, /Stack frames/);
+  assert.match(text, /judged the last answer incorrect/);
+});
+
+const bareRepo = files => {
+  const s = newSession({
+    topic: "T",
+    repo: { owner: "o", repo: "r", ref: "main", dir: "", files, outline: "" },
+  });
+  return s;
+};
+
+test("asked-for paths: no repeats, nothing inherited, nothing huge", () => {
+  const s = bareRepo([
+    { path: "constructor", size: 10 },
+    { path: "a.js", size: 10 },
+    { path: "big.csv", size: 5_000_000 },
+  ]);
+  const got = resolveRead(s, [
+    "a.js",
+    "a.js",
+    "a.js/",
+    "constructor",
+    "big.csv",
+  ]);
+  assert.deepEqual(got.fetch, ["a.js", "constructor"]);
+  assert.ok(got.notes.some(n => /big\.csv is too big/.test(n)));
+});
+
+test("new files alone can't push a session over its budget", () => {
+  const s = bareRepo([]);
+  const closed = storeFiles(
+    s,
+    ["a", "b", "c", "d"].map(path => ({ path, text: "x".repeat(55_000) }))
+  );
+  const size = Object.values(s.files).reduce((n, f) => n + f.text.length, 0);
+  assert.ok(size <= FILE_BUDGET);
+  assert.equal(closed.length, 2);
+});
+
+test("the first message names what is open", () => {
+  const s = bareRepo([{ path: "a.js", size: 3 }]);
+  addLearner(s, "Teach me: T");
+  storeFiles(s, [{ path: "a.js", text: "abc" }]);
+  assert.match(contents(s)[0].text, /Open now: a\.js/);
+});
+
+test("storage that is switched off loses nothing; a full one spares the open session", () => {
+  const mk = (id, updated) => ({
+    ...newSession({ topic: id }),
+    id,
+    updated,
+    files: { "a.js": { text: "x", at: 1 } },
+  });
+  const state = { current: "open", sessions: [mk("open", 1), mk("other", 2)] };
+  delete state.sessions[1].vizzes;
+  assert.equal(
+    saveAll(
+      {
+        setItem() {
+          throw new Error("SecurityError");
+        },
+      },
+      state
+    ),
+    false
+  );
+  assert.ok(state.sessions.every(s => s.files["a.js"]));
+  let calls = 0;
+  const full = {
+    setItem() {
+      if (calls++ < 1)
+        throw Object.assign(new Error("full"), { name: "QuotaExceededError" });
+    },
+  };
+  assert.equal(saveAll(full, state), true);
+  assert.ok(
+    state.sessions[0].files["a.js"],
+    "the open session keeps its files"
+  );
+  assert.ok(!state.sessions[1].files["a.js"]);
+});
+
+test("questions about what code returns or outputs are not format talk", () => {
+  for (const text of [
+    "What does this endpoint return as JSON when the user is missing?",
+    "Why does the handler respond with JSON rather than HTML?",
+    "Look at line 12. What do you think this output should be?",
+    "This response must carry a Content-Type header. Which one, and why?",
+    "Why does the code send only JSON to the server?",
+  ])
+    assert.equal(parseTurn(say(text)).say, text);
+  for (const text of [
+    "Let me just output pure JSON directly! What is a pointer?",
+    "I should return only JSON. What is a pointer?",
+  ])
+    assert.throws(() => parseTurn(say(text)));
+});
+
+test("a long run of nonsense is given up on quickly", () => {
+  const began = Date.now();
+  assert.throws(() => parseTurn(`{"a":"${"{".repeat(100_000)}`));
+  assert.ok(Date.now() - began < 1000);
+});
+
+test("a full browser never empties the files of the session on screen", () => {
+  const s = {
+    ...newSession({ topic: "T" }),
+    id: "open",
+    files: { "a.js": { text: "x", at: 1 } },
+  };
+  const state = { current: "open", sessions: [s] };
+  const full = {
+    setItem() {
+      throw Object.assign(new Error("full"), { name: "QuotaExceededError" });
+    },
+  };
+  assert.equal(saveAll(full, state), false);
+  assert.ok(s.files["a.js"]);
+  // If it fits without them, the conversation is saved and the files stay
+  // in memory.
+  let written = "";
+  const tight = {
+    setItem(_, text) {
+      if (text.includes('"a.js"'))
+        throw Object.assign(new Error("full"), { name: "QuotaExceededError" });
+      written = text;
+    },
+  };
+  assert.equal(saveAll(tight, state), true);
+  assert.ok(s.files["a.js"]);
+  assert.equal(JSON.parse(written).sessions[0].topic, "T");
 });

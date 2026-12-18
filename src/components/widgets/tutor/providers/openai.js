@@ -1,7 +1,7 @@
 // OpenAI's API, called straight from the browser with the reader's own
 // key.
 
-import { ApiError, kindOf } from "./errors.js";
+import { ApiError, cutoff, kindOf, schemaRejected } from "./errors.js";
 
 const BASE = "https://api.openai.com/v1";
 
@@ -27,8 +27,10 @@ async function call(path, { key, body, signal }) {
   let data = null;
   try {
     data = await res.json();
-  } catch {
-    /* an empty or non-JSON body; handled below */
+  } catch (e) {
+    if (e?.name === "AbortError" || signal?.aborted)
+      throw new ApiError("Stopped.", { kind: "aborted" });
+    /* otherwise an empty or non-JSON body; handled below */
   }
   if (!res.ok) {
     const message = data?.error?.message || `OpenAI answered ${res.status}.`;
@@ -42,7 +44,7 @@ async function call(path, { key, body, signal }) {
 
 const CHAT = /^(gpt-|o\d|chatgpt-)/;
 const NOT_CHAT =
-  /audio|realtime|image|tts|transcribe|embedding|search|instruct|moderation|codex|whisper|dall/;
+  /audio|realtime|image|tts|transcribe|embedding|search|instruct|moderation|codex|whisper|dall|computer-use|-pro\b|-base/;
 
 /** The chat models this key can use, newest first. */
 async function listModels(key, signal) {
@@ -70,13 +72,18 @@ async function generate({ key, model, system, turns, schema, signal }) {
         body: { ...body, response_format: { type: "json_object" } },
       });
     } catch (e) {
-      if (!(e instanceof ApiError) || e.status !== 400) throw e;
+      if (!schemaRejected(e)) throw e;
       data = await call("chat/completions", { key, signal, body });
     }
   } else data = await call("chat/completions", { key, signal, body });
 
   const choice = data?.choices?.[0];
   const text = choice?.message?.content;
+  if (choice?.finish_reason === "length") throw cutoff();
+  if (choice?.finish_reason === "content_filter")
+    throw new ApiError("OpenAI's content filter stopped this reply.", {
+      kind: "blocked",
+    });
   if (!text)
     throw new ApiError(
       choice?.message?.refusal
